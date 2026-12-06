@@ -20,7 +20,7 @@ It pays for its own inputs (tester payouts, Claude inference and Hedera fees) an
 
 Next.js 16 (App Router, Server Actions) with a background worker, started from `instrumentation.ts`, that ticks every 10 seconds. On each tick it polls the Hedera Mirror Node for escrow payments by memo, opens runs, starts AI testers, closes runs and settles.
 
-**Hedera** (`@hashgraph/sdk`): the agent has its own testnet account, `0.0.11758477`. Three HCS topics carry jobs (rules committed before recruiting, and deliveries), decisions (intake, screening, grading, refunds) and the ledger (every revenue and cost line, plus per-run P&L). HFS stores a delivery receipt with the report's sha256. Payouts and refunds are HBAR transfers. Screening reads account age, funding parent and history from the Mirror Node to turn away team-funded, brand-new and clustered wallets.
+**Hedera** (`@hiero-ledger/sdk`): the agent has its own testnet account, `0.0.11758477`. Three HCS topics carry jobs (rules committed before recruiting, and deliveries), decisions (intake, screening, grading, refunds) and the ledger (every revenue and cost line, plus per-run P&L). HFS stores a delivery receipt with the report's sha256. Payouts and refunds are HBAR transfers. Screening reads account age, funding parent and history from the Mirror Node to turn away team-funded, brand-new and clustered wallets.
 
 **Claude** (Anthropic SDK): Opus 5.5 reviews each brief (fenced as untrusted data), grades reports and writes the final report. AI tester personas run on Sonnet 5.5 with the web fetch tool. Every call is costed from token usage and mirrored into the ledger in HBAR, so inference is a real input cost. Copied reports are caught by text similarity, and instructions aimed at the grader inside a report get it rejected.
 
@@ -33,7 +33,7 @@ Two hacks worth noting. Storing a whole report on HFS cost 11.25 HBAR, about 1.8
 | Field | Value |
 |---|---|
 | GitHub | https://github.com/AloysJehwin/nexora |
-| Live demo | _add once hosted_ |
+| Live demo | _Vercel URL: added at deploy_ |
 | Demo video | upload the final MP4 (2–4 min) |
 | Agent account | https://hashscan.io/testnet/account/0.0.11758477 |
 | Ledger topic | https://hashscan.io/testnet/topic/0.0.11758483 |
@@ -43,14 +43,16 @@ Two hacks worth noting. Storing a whole report on HFS cost 11.25 HBAR, about 1.8
 
 **How we used Hedera**
 
-- The agent has its own account, `0.0.11758477`, and both earns from it (escrow becomes revenue as reports are accepted) and spends from it (tester payouts, refunds, HCS, HFS and transfer fees).
-- The revenue and cost ledger is published on HCS topic `0.0.11758483`: every revenue line, payout, Claude inference cost and per-run P&L, each with its transaction ID on HashScan.
+- The agent has its own account, `0.0.11758477`, and both earns from it (escrow becomes revenue when an AI pass is delivered or a human report is accepted) and spends from it (tester payouts, refunds, HCS, HFS and transfer fees).
+- The revenue and cost ledger is published on HCS topic `0.0.11758483`: every revenue line, payout, Claude inference cost and per-run P&L. Transfers carry their transaction ID on HashScan; inference lines carry a receipt hash.
 - Grading rules are hashed and committed to HCS topic `0.0.11758482` before testers are hired. Every intake, screening, grading and refund decision goes to `0.0.11758484`.
 - The Mirror Node is the agent's eyes: escrow detection by memo, sybil screening of tester accounts, proof that a tester really used the product, and the real network fees it paid.
 - Adaptive pricing: the price per accepted report rises when runway falls below a floor or a run attracts too many rejected reports, and the agent shuts down gracefully when it runs out.
 - Payments from team wallets are marked internal and never counted as outside revenue.
+- Order cap: every order gets a paid Claude intake review, so the agent takes at most 12 per hour and 3 per visitor per 10 minutes. Over the cap the API returns 429.
+- "Was it worth it?": after delivery, only the client that placed the order can answer once, with a 1-5 rating and whether it would order again (yes, cheaper or no). The answer goes to the decisions topic as `run.verdict` and to the dashboard under "Would builders pay again?".
 
-**Revenue so far**: _update before submitting._ As of this draft, all 6 orders were internal test runs paid from team wallets (18 HBAR billed, −49 HBAR net after early experiments), with no outside revenue yet.
+**Revenue so far**: _update before submitting._ As of 6 Dec, 20:30 IST: 6 orders, 2 refused at intake and 4 paid, all from team wallet `0.0.11758890`. No outside revenue yet. 30 HBAR escrow in, 12 HBAR refunded, 18 HBAR recognized from 3 AI passes. Costs 67.46 HBAR (25.21 inference, 19.25 network fees, 23 to fund team test accounts). Net −49.46 HBAR, mostly set-up and early Opus and HFS experiments.
 
 ## Partner: ParticleCS (Bloxchain)
 

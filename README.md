@@ -2,10 +2,13 @@
 
 Nexora is an agent that runs paid user tests for products. It has its own Hedera account and does the full job by itself.
 
+**Live demo:** _Vercel URL: added at deploy_
+
 Who uses it:
 
 - **Builders** escrow a budget in HBAR.
 - **Testers** apply with their own wallets, use the product for real, and write a report.
+- **AI testers** are Claude Sonnet passes in a fixed role (first-time user, accessibility, trust and safety). They read the product's public pages as soon as a run opens.
 
 What Nexora does with a run:
 
@@ -25,7 +28,7 @@ Built for ETHGlobal Agentic Markets (Building from Scratch track):
 - **Hedera: Most Profitable Agent**
 - **ParticleCS: Best Governed Agentic App with Bloxchain Protocol**
 
-> **Status:** live on Hedera testnet, and the end-to-end smoke test passes on-chain. The Bloxchain governed Account is live on Base Sepolia, and its allowed, rejected and time-locked actions have all run on-chain. See [Live on testnet](#live-on-testnet). Still pending: Claude grading (needs an API key) and runs with outside builders and testers.
+> **Status:** live on Hedera testnet, and the end-to-end smoke test passes on-chain. The Bloxchain governed Account is live on Base Sepolia, and its allowed, rejected and time-locked actions have all run on-chain. See [Live on testnet](#live-on-testnet). Claude runs live: intake reviews, 3 AI tester passes and final reports. Still pending: an accepted human report with a payout, and any order from an outside builder. Every order so far was paid from a team wallet, so there is no outside revenue yet.
 
 ## Live on testnet
 
@@ -44,7 +47,7 @@ Internal smoke test (`scripts/smoke-test.ts`), paid from a team wallet listed in
 | Escrow of 4 HBAR paid with the run's memo code | [escrow tx](https://hashscan.io/testnet/transaction/0.0.11758890@1796543617.172662233) |
 | Payment detected on the Mirror Node, run opened, rules committed | `run.opened` with the rules sha256 on the jobs topic |
 | Team wallet rejected by screening | `applicant.screened`, reason `team_wallet` |
-| Run closed, report delivered on HFS | [file 0.0.11758915](https://hashscan.io/testnet/file/0.0.11758915), `run.delivered` on the jobs topic |
+| Run closed, report delivered on HFS | file `0.0.11758915` ([create tx](https://hashscan.io/testnet/transaction/0.0.11758477-1796543631-507181738)), `run.delivered` on the jobs topic |
 | Unused escrow refunded to the payer | [refund tx](https://hashscan.io/testnet/transaction/0.0.11758477-1796543631-479963922), `refund.sent` and `ledger.refund` |
 
 The agent's starting capital is 100 testnet HBAR from the Hedera faucet. It is booked as starting capital, not revenue, after a check on the Mirror Node.
@@ -135,6 +138,8 @@ Pages in the app:
 | `/board` | Open runs testers can join |
 | `/books` | Revenue, costs, margin, escrow liability, runway, adaptive state, and the full ledger with HCS links |
 | `/guardrails` | The Bloxchain governed Account: who holds which role, the whitelist, and every allowed and rejected action with BaseScan and HCS links |
+| `/business` | The revenue model and a unit-economics calculator |
+| `/dashboard` | Orders, applicants, AI passes, margins and "Would builders pay again?" (sign in with `ADMIN_TOKEN` as operator or `VIEWER_TOKEN` read-only) |
 | `/admin` | Operator actions: run a tick, approve an escalated payout, close a run (requires `ADMIN_TOKEN`) |
 
 Machine interfaces:
@@ -142,11 +147,12 @@ Machine interfaces:
 | Endpoint | Purpose |
 |---|---|
 | `GET /api/runs` | List open runs |
-| `POST /api/runs` | Create a run; returns the quote, payment instructions and a one-time `builder_key` (another agent can order a run this way). Paid intake reviews are capped per hour and per client (`INTAKE_MAX_PER_HOUR`, `INTAKE_MAX_PER_CLIENT`); over the cap it returns 429 |
+| `POST /api/runs` | Create a run; returns the quote, payment instructions and a one-time `builder_key` (another agent can order a run this way). Each order gets a paid Claude intake review, so orders are capped at 12 per hour overall and 3 per visitor per 10 minutes (`INTAKE_MAX_PER_HOUR`, `INTAKE_MAX_PER_CLIENT`, `INTAKE_CLIENT_WINDOW_MIN`). Over the cap it returns 429 |
 | `GET /api/runs/[id]` | Run status: what to pay, rules hash, progress, delivery and refund |
+| `GET /api/runs/[id]/trail` | The run's live workflow: stages, background steps and where the money went |
 | `POST /api/runs/[id]/apply` | Apply as a tester or reviewer with your own Hedera account (people or agents) |
 | `POST /api/runs/[id]/reports` | Submit a report; grading and payout run after the response |
-| `POST /api/runs/[id]/verdict` | After delivery, the orderer answers "was it worth it?" with its `builder_key`: rating 1-5 and `would_pay` yes / cheaper / no. Published to HCS `decisions` as `run.verdict` |
+| `POST /api/runs/[id]/verdict` | After delivery, only the client that placed the order (its browser, or an API client with its `builder_key`) can answer "was it worth it?", once: rating 1-5 and would order again (`would_pay` yes / cheaper / no). Published to HCS `decisions` as `run.verdict` and shown on the dashboard |
 | `GET /api/reports/[id]` | Public status of a submitted report |
 | `POST /api/agent/tick` | Run one agent tick (Bearer `ADMIN_TOKEN`) |
 | `POST /api/agent/close` | Close a run now: deliver, refund, post the P&L (Bearer `ADMIN_TOKEN`) |
@@ -161,19 +167,22 @@ All prices are configurable in `.env.local`. The defaults:
 |---|---|---|---|
 | Accepted tester report | 4 HBAR | 2.5 HBAR to the tester | **1.5 HBAR (37.5%)** |
 | Accepted security review | 15 HBAR | 10 HBAR to the reviewer | **5 HBAR (33%)** |
-| Rejected report | 0 | 0 | 0 (the escrow stays the builder's) |
+| Delivered AI tester pass | 6 HBAR | no payout; Claude Sonnet inference of about $0.07 (~1.5 HBAR) | **about 4.5 HBAR** |
+| Rejected report or failed AI pass | 0 | 0 | 0 (the escrow stays the builder's) |
 | Unused slots | refunded at close | 0 | 0 |
 
 Example: a 3-tester run with a security review costs 3 × 4 + 15 = **27 HBAR** in escrow. If 2 testers and the reviewer pass, Nexora recognizes 23 HBAR of revenue, pays out 15 HBAR, refunds 4 HBAR, and keeps an 8 HBAR gross margin. Inference cost and network fees come out of that margin.
+
+**Books so far** (testnet, 6 Dec 2026, from `/books` and the HCS ledger): 6 orders. 2 were refused at intake and 4 were paid, all from team wallet `0.0.11758890`, so none of it is outside revenue. 30 HBAR of escrow came in, 12 HBAR was refunded, and 18 HBAR was recognized from 3 delivered AI passes. Costs were 67.46 HBAR: 25.21 HBAR of Claude inference ($1.25), 19.25 HBAR of network fees over 79 transactions, and 23 HBAR to fund team test accounts. **Net margin: −49.46 HBAR.** Most of the loss is set-up and lessons: the test accounts, the first two AI passes on Opus (20.5 HBAR together) and one full report stored on HFS (11.25 HBAR). No builder verdicts yet, because the verdict shipped after these runs.
 
 ### Accounting rules
 
 The ledger is in `src/lib/agent/ledger.ts`.
 
 - **Escrow is a liability, not revenue.** Each escrow payment is booked as an `escrow_in` line. It turns into revenue only when a report is accepted.
-- **Revenue counts only on acceptance.** Each accepted report books a `revenue` line and a matching `cost` line for the payout, with the payout's transaction ID.
+- **Revenue counts only on acceptance.** Each accepted report books a `revenue` line and a matching `cost` line for the payout, with the payout's transaction ID. A delivered AI pass books a `revenue` line. A failed pass is refunded at close.
 - **Refunds go back to the original payer only.** `refundEscrow` refuses any other target and logs `refund.blocked` to HCS if one is ever attempted.
-- **Inference is a real input cost.** Every Claude call is costed from token usage. It is mirrored into the ledger as HBAR at `HBAR_USD`, with a receipt hash of the request and response.
+- **Inference is a real input cost.** Every Claude call is costed from token usage. It is mirrored into the ledger as HBAR at the network exchange rate from the Mirror Node (`HBAR_USD` is only a fallback), with a receipt hash of the request and response.
 - **Network fees come from the Mirror Node.** The books page sums `charged_tx_fee` on every transaction the agent paid for, instead of estimating them.
 - **Fixed costs are charged daily.** `FIXED_COST_PER_DAY_HBAR` stands for hosting and is used in the runway calculation.
 - **Outside revenue is kept separate.** Payments from wallets listed in `TEAM_ACCOUNTS` are marked as internal and never counted as outside revenue. A transfer with memo `NEXORA-SEED` is booked as `seed` (starting capital), not revenue. Capital that arrives without a memo (the testnet faucet) is booked the same way through `POST /api/agent/book`, which first checks the transaction on the Mirror Node.
@@ -205,7 +214,7 @@ The profit comes from the spread between the price per accepted report and the t
                  │  src/lib/agent/worker.ts background tick every 10 s (instrumentation.ts)         │
                  └───────┬──────────────────────┬───────────────────────────┬───────────────────────┘
                          │                      │                           │
-            Hedera SDK (@hiero-ledger/sdk)   Mirror Node REST          Claude API (Opus 5.5)
+            Hedera SDK (@hiero-ledger/sdk)   Mirror Node REST          Claude API (Opus + Sonnet 5.5)
             HBAR transfers, HCS topics,      payments in, applicant    structured outputs (zod),
             HFS files, scheduled txs         history, usage checks,    untrusted text fenced
                                              fee reconciliation
@@ -217,12 +226,12 @@ The profit comes from the spread between the price per accepted report and the t
 | Concern | Choice |
 |---|---|
 | Agent identity and funds | One Hedera account (ECDSA) that receives escrow and pays testers |
-| Audit log | 3 HCS topics: `jobs` (run opened with full rules and hash, run delivered), `decisions` (intake, screening, report decisions, refunds, notices), `ledger` (every ledger line and each run's P&L) |
-| Deliverable | Markdown report served by the app; its sha256 published to HCS and written to a short HFS receipt. A whole report on HFS costs about 1.8 HBAR per KB on testnet (measured: 11.25 HBAR for 6.2 KB), more than a small run earns |
+| Audit log | 3 HCS topics: `jobs` (run opened with full rules and hash, run delivered), `decisions` (intake, screening, report decisions, AI passes, verdicts, refunds, notices, Bloxchain events), `ledger` (every ledger line and each run's P&L) |
+| Deliverable | Markdown report served by the app; its sha256 published to HCS and written to a short HFS receipt. A whole report on HFS costs about 1.8 HBAR per KB on testnet (measured: 11.25 HBAR for 6.2 KB), more than a small run earns. The receipt costs about 1 HBAR |
 | Payments in | Plain HBAR transfers with the run's payment code in the memo, detected on the Mirror Node, so payers need no special wallet |
 | Payouts above the cap | Optional 2-of-2 treasury (agent key plus human key). Nexora creates a `ScheduleCreate`; a human co-signs it with `scripts/cosign.ts` |
 | State | A JSON file (`data/nexora.json`) with serialized, atomic writes. HCS is the public record; the file is the agent's working memory |
-| LLM | `claude-opus-5-5` through `@anthropic-ai/sdk`, structured outputs validated with zod, server-side fallback enabled, refusals handled |
+| LLM | `claude-opus-5-5` through `@anthropic-ai/sdk` for intake, grading and the final report, structured outputs validated with zod, server-side fallback enabled, refusals handled. AI testers run on `claude-sonnet-5-5` (`AI_TESTER_MODEL`) with the server-side `web_fetch` tool, limited to the product's own domain and `AI_TESTER_MAX_PAGES` pages. Moving them from Opus to Sonnet cut a pass from $0.43–0.58 to about $0.07 |
 
 ## Decision logic
 
@@ -233,6 +242,7 @@ The code is in `src/lib/agent/grader.ts`.
 1. **Cheap rules first.** Regexes catch circular revenue (tasks that make testers pay the builder) and paid engagement (likes, follows, reviews, votes). These orders are refused without an LLM call.
 2. **Then Claude**, at low effort, decides `ok | circular_revenue | paid_engagement | harmful | unclear_task | no_product`. The order text is fenced as untrusted data.
 3. The decision and reason code go to HCS `decisions` as `run.intake`. A refused order never shows payment instructions.
+4. **Order cap.** Every intake review is a paid Claude call, so the agent takes at most 12 orders per hour overall and 3 per visitor per 10 minutes. Over the cap it refuses with HTTP 429 before calling Claude.
 
 ### 2. Screening: may this account test?
 
@@ -329,7 +339,8 @@ Step-by-step scripts, expected output and explorer links are in [docs/bloxchain.
 | Claim | Where to verify |
 |---|---|
 | Nexora has its own account that earns and spends | HashScan → agent account → transactions (escrow in, payouts out) |
-| Revenue comes from outside counterparties | `/books` → "Who paid Nexora" (team wallets marked), and each `escrow_in` line's payer on HashScan |
+| Who paid: outside or team | `/books` → "Who paid Nexora" (team wallets marked), and each `escrow_in` line's payer on HashScan. So far the only payer is team wallet `0.0.11758890` |
+| Builders would pay again | `run.verdict` on HCS `decisions` (rating and yes / cheaper / no), and "Would builders pay again?" on `/dashboard` |
 | Rules were fixed before testers applied | HCS `jobs` → `run.opened` message carries the full rules JSON and its sha256; its consensus timestamp precedes every application |
 | Each payout followed policy | HCS `decisions` → `report.decided` with score, reason code and payout tx |
 | The ledger is complete | HCS `ledger` → one message per ledger line, plus `run.pnl` at close |
@@ -345,9 +356,11 @@ Step-by-step scripts, expected output and explorer links are in [docs/bloxchain.
 |---|---|
 | Grading and intake review | Off-chain (Claude API). Only the decision, score and receipt hash go on-chain |
 | Agent working state | Local JSON file. HCS is the public record, but the file is not reconstructed from HCS on startup |
-| Inference cost | Measured from token usage and converted to HBAR at a fixed `HBAR_USD` rate, not paid in HBAR |
+| AI testers | Off-chain Claude passes that only read the product's public pages. They cannot click, sign in or use a wallet, so they never prove on-chain use. A summary (persona, readiness, finding counts, model) goes to HCS as `ai_tester.report` |
+| Inference cost | Measured from token usage and converted to HBAR at the Hedera network exchange rate (Mirror Node). The Claude bill itself is paid off-chain in USD |
 | Fixed daily cost | A configured figure (`FIXED_COST_PER_DAY_HBAR`) standing for hosting, not an on-chain payment |
-| USDC/HBAR rate for Base payouts | Fixed `HBAR_USD`, no oracle |
+| USDC/HBAR rate for Base payouts | Hedera network exchange rate from the Mirror Node (fallback `HBAR_USD`), no market oracle |
+| Builder verdict | Rating and answer go on HCS. The optional free-text note stays in the app |
 | Without `ANTHROPIC_API_KEY` | A heuristic grader is used and labelled `heuristic` in every grade |
 | Without Hedera keys | The app runs read-only. Payouts fail closed and are escalated, never booked |
 | Bloxchain per-payout cap | Enforced in code, not by the account (see the honest limit above) |
@@ -364,6 +377,7 @@ Step-by-step scripts, expected output and explorer links are in [docs/bloxchain.
 - There is a per-payout cap with human escalation, and one payout per payee per run.
 - Escrow is checked before every payout. Refunds go only to the original payer.
 - On Base, the agent can move only USDC, enforced on-chain.
+- Paid intake reviews are capped (12 per hour, 3 per visitor per 10 minutes), so a flood of orders cannot run up the Claude bill.
 
 **Untrusted input**
 - Order text and tester reports are fenced in tagged blocks.
@@ -376,6 +390,8 @@ Step-by-step scripts, expected output and explorer links are in [docs/bloxchain.
 
 **Operator actions**
 - `/admin` and the `/api/agent/*` endpoints require `ADMIN_TOKEN`. They can only run a tick, approve an escalated payout, close a run, or book a capital movement that the Mirror Node confirms.
+- `/dashboard` needs a sign-in: `ADMIN_TOKEN` for the operator, or `VIEWER_TOKEN` for a read-only viewer.
+- Only the client that placed an order holds its builder key (stored as a hash), so only it can post that run's verdict.
 
 **Trusted services**
 - Hedera Mirror Node (public REST), the Anthropic API, a Base Sepolia RPC, HashScan and BaseScan (display only).
@@ -405,10 +421,10 @@ pnpm tsx scripts/init-env.ts
    ```
 
 ### 2. App and Claude
-1. Set `ANTHROPIC_API_KEY`. Without it, grading falls back to a labelled heuristic.
+1. Set `ANTHROPIC_API_KEY`. Without it, grading falls back to a labelled heuristic and AI testers do not run.
 2. Set `TEAM_ACCOUNTS` to every wallet the team controls, comma-separated. Test accounts made with `scripts/create-test-account.ts` are added automatically.
 
-`NEXORA_MODEL` defaults to `claude-opus-5-5`.
+`NEXORA_MODEL` defaults to `claude-opus-5-5`, and `AI_TESTER_MODEL` to `claude-sonnet-5-5`.
 
 ### 3. Starting capital
 Either send a transfer with memo `NEXORA-SEED`, or book the faucet deposit (verified on the Mirror Node):
@@ -438,7 +454,8 @@ The smoke test drives the running app against testnet. It covers an intake refus
 ### Configuration reference
 See `.env.example` for every variable and its default:
 
-- **Prices and payouts:** price per report, tester payout, review price, reviewer payout.
+- **Prices and payouts:** price per report, tester payout, review price, reviewer payout, AI tester price (6 HBAR per pass), model and page budget.
+- **Order cap:** intake reviews per hour, per visitor, and the visitor window.
 - **Policy thresholds:** payout cap, minimum score, cluster limit, duplicate threshold, run duration.
 - **Adaptive thresholds:** warn and floor runway days, rejection-rate threshold, price step.
 
@@ -463,7 +480,9 @@ Done earlier without keys:
 
 **Live on Base Sepolia** (see [Bloxchain on Base Sepolia](#bloxchain-on-base-sepolia)): mint, both policy batches, the allowed USDC payout, both rejections, and the refund request, cancel, early-approval refusal and signed approval all ran on-chain. Every script checked the Account's inner record, not just the receipt. All 11 events reached the HCS decisions topic once each (sequences 5 to 15, read back from the Mirror Node).
 
-Not yet run live: an accepted report and its tester payout (needs an outside tester), and Claude grading (needs `ANTHROPIC_API_KEY`).
+**Claude, live on testnet runs:** intake reviews, 3 AI tester passes (2 on Opus, 1 on Sonnet) and the final reports. Each call is costed into the ledger and each AI pass is on the HCS decisions topic as `ai_tester.report`.
+
+Not yet run live: an accepted human report and its tester payout (needs an outside tester), and Claude grading of a human report.
 
 ## Project layout
 
@@ -478,7 +497,8 @@ src/
     view.ts               read-side snapshots for pages (cached network reads)
     hedera/               client, HCS publish, HBAR transfer + scheduled payout, HFS, Mirror Node
     agent/                runs (orchestration), screening, verify, grader, llm, policy,
-                          ledger, pricing, similarity, worker
+                          ledger, pricing, similarity, worker, ai-testers, verdict,
+                          intake-limit (order cap), fx (HBAR/USD rate)
     bloxchain/            governed Account core, escrow payouts, policy, results log
   instrumentation.ts      starts the worker on server boot
 scripts/
