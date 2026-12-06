@@ -2,7 +2,7 @@
 
 From building Nexora's governed tester escrow on Base Sepolia with `@bloxchain/sdk` 2.0.2 and `@bloxchain/contracts` 2.0.0. Nexora pays testers USDC from a BasicAccount. The agent holds Broadcaster plus a custom `PAYOUT_AGENT` role, and the human owner reviews refunds through the time-locked path. Details are in [docs/bloxchain.md](docs/bloxchain.md).
 
-> Status: the integration typechecks. The read-only `01-mint.ts --dry-run` passes against Base Sepolia, and offline policy planning, batch encoding and error decoding pass. Notes from the first live run go in the last section.
+> Status: run end to end on Base Sepolia on 2026-12-06. Account `0x24677144ADbA1C27B6D2753ddD3FBa4e56545470`. The run covered mint, guard and role batches, an allowed payout, two rejections, and a refund that was requested, cancelled, requested again, refused early, then approved with a signature. Notes from that run are in the last section.
 
 ## What worked well
 
@@ -29,4 +29,27 @@ From building Nexora's governed tester escrow on Base Sepolia with `@bloxchain/s
 
 ## Notes from the live run
 
-> Team: add what happened on the first real mint, configure, payout and rejection runs (gas used, anything that differed from the docs).
+Every step worked on the first live attempt and behaved as the SDK types and contract source describe. What we measured and noticed:
+
+- **Gas used:**
+
+  | Step | Gas used |
+  |---|---|
+  | Mint | 16,152,497 |
+  | Guard batch | 1,452,360 |
+  | Role batch | 3,050,232 |
+  | Allowed payout | 506,098 |
+  | Refund request | 425,915 |
+  | Signed approval | 244,035 |
+  | Cancel | 122,459 |
+  | Reverted WETH transfer | 102,447 |
+  | Reverted early approval | 93,789 |
+  | Reverted `approve()` | 65,965 |
+
+  The whole demo cost about 0.00014 ETH of gas.
+- **The mint's headroom is thin.** It used 16.15M of the catalog's 16,777,216 gas limit, about 96%. A slightly larger BasicAccount, or an init with more roles, could go over. Either publish the margin or raise the limit.
+- **Readiness checks paid off.** Before the batches, the flow check named every missing whitelist entry and grant. After them it showed all 3 grants satisfied. That made the "grant the action on the handler selector too" rule easy to verify.
+- **Inner-record checks are essential.** The outer receipts were `success` even for governed calls. We trusted only the Account's record status and the USDC `Transfer` event.
+- **Custom errors decode cleanly.** An `eth_call` with the same calldata returned the error before we mined each refusal. The errors were `TargetNotWhitelisted`, `NoPermission` and `BeforeReleaseTime`.
+- **Signed approvals skip the release time.** A direct early approval reverts with `BeforeReleaseTime`. An owner-signed `approveTimeLockExecutionWithMetaTx`, submitted by the Broadcaster, completes right away. That's sensible, because the owner's signature is the review. But it means the time lock binds only the direct path. It deserves a prominent line in the docs.
+- **Faucet friction (not Bloxchain).** The Coinbase Developer Platform faucet now gives 0.0001 Base Sepolia ETH per claim, so funding took many claims. A one-line gas estimate for the whole flow in the docs would help builders ask for the right amount.
