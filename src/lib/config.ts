@@ -44,6 +44,8 @@ const EnvSchema = z.object({
 
   PUBLIC_BASE_URL: z.string().default("http://localhost:3000"),
   ADMIN_TOKEN: z.string().optional(),
+  // Read-only dashboard access (for demos and judges). Leave unset to allow only the operator token.
+  VIEWER_TOKEN: z.string().optional(),
 
   // Wallets that belong to the team. Payments from them are never counted as outside revenue,
   // and testers funded by them are rejected.
@@ -55,6 +57,15 @@ const EnvSchema = z.object({
   TESTER_PAYOUT_HBAR: num(2.5),
   REVIEW_PRICE_HBAR: num(15),
   REVIEWER_PAYOUT_HBAR: num(10),
+  AI_TESTER_PRICE_HBAR: num(6),
+  AI_TESTER_MAX_PAGES: num(2),
+  // AI testers read pages and write one report: a mid-size model keeps each pass well under its price.
+  AI_TESTER_MODEL: z.string().default("claude-sonnet-5-5"),
+  AI_TESTER_PAGE_TOKENS: num(12000),
+  // Each order gets a paid Claude intake review before payment: cap them so a public form can't drain the budget.
+  INTAKE_MAX_PER_HOUR: num(12),
+  INTAKE_MAX_PER_CLIENT: num(3),
+  INTAKE_CLIENT_WINDOW_MIN: num(10),
   PAYOUT_CAP_HBAR: num(8),
   MIN_REPORT_SCORE: num(60),
   MAX_TESTERS_PER_RUN: num(25),
