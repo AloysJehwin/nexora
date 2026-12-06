@@ -1,7 +1,7 @@
 /**
  * One-time setup: creates Nexora's three HCS topics (jobs, ledger, decisions) from the agent
  * account and, if HUMAN_PUBLIC_KEY is set, a 2-of-2 treasury for escalated payouts.
- * Prints the IDs to paste into .env.local. Never prints keys.
+ * Writes the new IDs into .env.local (and prints them). Never prints keys.
  *
  *   pnpm tsx scripts/setup-hedera.ts
  */
@@ -11,6 +11,7 @@ config();
 
 import { AccountCreateTransaction, Hbar, KeyList, PublicKey, TopicCreateTransaction } from "@hiero-ledger/sdk";
 import { agent } from "../src/lib/hedera/client";
+import { upsertEnvLocal } from "./lib/env-file";
 
 async function main() {
   const { client, accountId, key } = agent();
@@ -36,7 +37,8 @@ async function main() {
     const receipt = await resp.getReceipt(client);
     out.NEXORA_TREASURY_ACCOUNT_ID = receipt.accountId!.toString();
   }
-  console.log("\nAdd these to .env.local:\n");
+  if (Object.keys(out).length) upsertEnvLocal(out);
+  console.log(Object.keys(out).length ? "\nWritten to .env.local:\n" : "\nNothing new to create.");
   for (const [k, v] of Object.entries(out)) console.log(`${k}=${v}`);
   client.close();
 }
