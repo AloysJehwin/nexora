@@ -25,12 +25,35 @@ Built for ETHGlobal Agentic Markets (Building from Scratch track):
 - **Hedera: Most Profitable Agent**
 - **ParticleCS: Best Governed Agentic App with Bloxchain Protocol**
 
-> **Status:** the code is complete and typechecks. Every flow has been exercised offline (no keys); see [What was verified](#what-was-verified). The live Hedera, Claude and Base Sepolia flows need the keys listed under [Setup](#setup).
+> **Status:** live on Hedera testnet, and the end-to-end smoke test passes on-chain; see [Live on testnet](#live-on-testnet). Still pending: Claude grading (needs an API key), the Bloxchain account on Base Sepolia (needs gas), and runs with outside builders and testers.
+
+## Live on testnet
+
+| What | ID | Link |
+|---|---|---|
+| Nexora agent account | `0.0.11758477` | [HashScan](https://hashscan.io/testnet/account/0.0.11758477) |
+| Jobs topic (runs opened with rules, deliveries) | `0.0.11758482` | [HashScan](https://hashscan.io/testnet/topic/0.0.11758482) |
+| Ledger topic (every ledger line, run P&L) | `0.0.11758483` | [HashScan](https://hashscan.io/testnet/topic/0.0.11758483) |
+| Decisions topic (intake, screening, report decisions, refunds) | `0.0.11758484` | [HashScan](https://hashscan.io/testnet/topic/0.0.11758484) |
+
+Internal smoke test (`scripts/smoke-test.ts`), paid from a team wallet listed in `TEAM_ACCOUNTS`, so none of it counts as revenue:
+
+| Step | Evidence |
+|---|---|
+| Paid-engagement order refused before any money moved | `run.intake` on the decisions topic, reason `paid_engagement` |
+| Escrow of 4 HBAR paid with the run's memo code | [escrow tx](https://hashscan.io/testnet/transaction/0.0.11758890@1796543617.172662233) |
+| Payment detected on the Mirror Node, run opened, rules committed | `run.opened` with the rules sha256 on the jobs topic |
+| Team wallet rejected by screening | `applicant.screened`, reason `team_wallet` |
+| Run closed, report delivered on HFS | [file 0.0.11758915](https://hashscan.io/testnet/file/0.0.11758915), `run.delivered` on the jobs topic |
+| Unused escrow refunded to the payer | [refund tx](https://hashscan.io/testnet/transaction/0.0.11758477-1796543631-479963922), `refund.sent` and `ledger.refund` |
+
+The agent's starting capital is 100 testnet HBAR from the Hedera faucet. It is booked as starting capital, not revenue, after a check on the Mirror Node.
 
 ---
 
 ## Contents
 
+- [Live on testnet](#live-on-testnet)
 - [Why someone pays for this](#why-someone-pays-for-this)
 - [How a run works](#how-a-run-works)
 - [Economic model](#economic-model)
@@ -102,8 +125,13 @@ Machine interfaces:
 |---|---|
 | `GET /api/runs` | List open runs |
 | `POST /api/runs` | Create a run; returns the quote and payment instructions (another agent can order a run this way) |
+| `GET /api/runs/[id]` | Run status: what to pay, rules hash, progress, delivery and refund |
+| `POST /api/runs/[id]/apply` | Apply as a tester or reviewer with your own Hedera account (people or agents) |
+| `POST /api/runs/[id]/reports` | Submit a report; grading and payout run after the response |
 | `GET /api/reports/[id]` | Public status of a submitted report |
 | `POST /api/agent/tick` | Run one agent tick (Bearer `ADMIN_TOKEN`) |
+| `POST /api/agent/close` | Close a run now: deliver, refund, post the P&L (Bearer `ADMIN_TOKEN`) |
+| `POST /api/agent/book` | Book starting capital or team-wallet funding after a Mirror Node check (Bearer `ADMIN_TOKEN`) |
 | `GET /.well-known/ucp` | Discovery manifest describing the service, prices and how to pay |
 
 ## Economic model
@@ -129,7 +157,8 @@ The ledger is in `src/lib/agent/ledger.ts`.
 - **Inference is a real input cost.** Every Claude call is costed from token usage. It is mirrored into the ledger as HBAR at `HBAR_USD`, with a receipt hash of the request and response.
 - **Network fees come from the Mirror Node.** The books page sums `charged_tx_fee` on every transaction the agent paid for, instead of estimating them.
 - **Fixed costs are charged daily.** `FIXED_COST_PER_DAY_HBAR` stands for hosting and is used in the runway calculation.
-- **Outside revenue is kept separate.** Payments from wallets listed in `TEAM_ACCOUNTS` are marked as internal and never counted as outside revenue. A one-time seed transfer with memo `NEXORA-SEED` is booked as `seed` (starting capital), not revenue.
+- **Outside revenue is kept separate.** Payments from wallets listed in `TEAM_ACCOUNTS` are marked as internal and never counted as outside revenue. A transfer with memo `NEXORA-SEED` is booked as `seed` (starting capital), not revenue. Capital that arrives without a memo (the testnet faucet) is booked the same way through `POST /api/agent/book`, which first checks the transaction on the Mirror Node.
+- **Team test wallets count against the margin.** HBAR the agent sends to a `TEAM_ACCOUNTS` wallet, for example to fund a test account, is booked as overhead, so it can't quietly leave the books.
 
 The books page shows each figure next to its evidence: gross billings, recognized revenue, payouts, inference, network fees, net margin, open escrow, runway, and a "who paid Nexora" table of distinct outside payers.
 
@@ -327,7 +356,7 @@ Step-by-step scripts, expected output and explorer links are in [docs/bloxchain.
 - On-chain usage must be paid by the tester's own account.
 
 **Operator actions**
-- `/admin` and `POST /api/agent/tick` require `ADMIN_TOKEN`. They can only run a tick, approve an escalated payout, or close a run.
+- `/admin` and the `/api/agent/*` endpoints require `ADMIN_TOKEN`. They can only run a tick, approve an escalated payout, close a run, or book a capital movement that the Mirror Node confirms.
 
 **Trusted services**
 - Hedera Mirror Node (public REST), the Anthropic API, a Base Sepolia RPC, HashScan and BaseScan (display only).
@@ -343,38 +372,49 @@ Requirements: Node 20+, pnpm.
 
 ```bash
 pnpm install
-cp .env.example .env.local
+pnpm tsx scripts/init-env.ts
 ```
 
+`init-env.ts` creates `.env.local` from `.env.example` with mode 600 and generates every missing key into it. That covers the Hedera agent key, `ADMIN_TOKEN`, and the Bloxchain owner, agent and recovery keys. It prints only public addresses. Run it again at any time: it fills only what is missing.
+
 ### 1. Hedera agent account
-1. Create an **ECDSA** testnet account at [portal.hedera.com](https://portal.hedera.com).
-2. Put `NEXORA_ACCOUNT_ID` and `NEXORA_PRIVATE_KEY` in `.env.local`.
-3. Create the three HCS topics (and, optionally, the 2-of-2 treasury if `HUMAN_PUBLIC_KEY` is set):
+1. Fund the printed **Hedera agent EVM alias** from the [testnet faucet](https://portal.hedera.com/faucet). Hedera creates the account on the first transfer.
+2. Run `init-env.ts` again. It finds the new account on the Mirror Node and writes `NEXORA_ACCOUNT_ID`.
+3. Create the three HCS topics. This also creates the optional 2-of-2 treasury if `HUMAN_PUBLIC_KEY` is set. The IDs are written into `.env.local`.
    ```bash
    pnpm tsx scripts/setup-hedera.ts
    ```
-4. Paste the printed `NEXORA_TOPIC_*` (and `NEXORA_TREASURY_ACCOUNT_ID`) lines into `.env.local`.
 
 ### 2. App and Claude
-1. Set `ANTHROPIC_API_KEY`.
-2. Set `ADMIN_TOKEN` to a long random string.
-3. Set `TEAM_ACCOUNTS` to every wallet the team controls, comma-separated.
+1. Set `ANTHROPIC_API_KEY`. Without it, grading falls back to a labelled heuristic.
+2. Set `TEAM_ACCOUNTS` to every wallet the team controls, comma-separated. Test accounts made with `scripts/create-test-account.ts` are added automatically.
 
 `NEXORA_MODEL` defaults to `claude-opus-5-5`.
 
-### 3. Starting capital (optional)
-Send one transfer to the agent account with memo `NEXORA-SEED`. It is booked as starting capital, not revenue.
+### 3. Starting capital
+Either send a transfer with memo `NEXORA-SEED`, or book the faucet deposit (verified on the Mirror Node):
+```bash
+curl -X POST localhost:3000/api/agent/book -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H 'content-type: application/json' -d '{"kind":"seed","txId":"<faucet tx id>"}'
+```
 
 ### 4. Bloxchain on Base Sepolia (optional, for USDC payouts)
-1. Get Base Sepolia ETH and Circle test USDC.
-2. Set `BASE_SEPOLIA_RPC_URL`, `BLOX_OWNER_PRIVATE_KEY`, `BLOX_AGENT_PRIVATE_KEY` and `BLOX_RECOVERY_ADDRESS`.
-3. Follow [docs/bloxchain.md](docs/bloxchain.md) to deploy the governed Account, apply the policy and run the allowed and rejected demos. Then set `BLOX_ACCOUNT_ADDRESS`.
+1. Send a little Base Sepolia ETH to the printed owner and agent addresses, and Circle test USDC to the owner.
+2. Follow [docs/bloxchain.md](docs/bloxchain.md) to mint the governed Account, apply the policy and run the allowed and rejected demos. Then set `BLOX_ACCOUNT_ADDRESS`.
 
 ### 5. Run
 ```bash
 pnpm dev
 ```
 Open http://localhost:3000. The worker starts with the server: it scans for payments and processes reports every 10 seconds.
+
+### 6. Smoke test (internal)
+```bash
+pnpm tsx scripts/create-test-account.ts BUILDER 20
+pnpm tsx scripts/create-test-account.ts TESTER 3
+pnpm tsx scripts/smoke-test.ts
+```
+The smoke test drives the running app against testnet. It covers an intake refusal, the escrow payment, payment detection, the rules on HCS, a screening rejection, the close, HFS delivery and the refund. Every payment comes from team wallets, so none of it counts as revenue.
 
 ### Configuration reference
 See `.env.example` for every variable and its default:
@@ -385,7 +425,12 @@ See `.env.example` for every variable and its default:
 
 ## What was verified
 
-Done without keys:
+**Live on Hedera testnet** (see [Live on testnet](#live-on-testnet)): all 8 smoke-test checks pass. The HCS messages on all three topics were read back from the Mirror Node, and the books page shows real network fees, the escrow, the refund and a 36-day runway. Live testing found and fixed three bugs that offline tests could not:
+- Oldest-first Mirror Node queries returned an empty first page, which broke the funding-source check.
+- Transaction lookups returned a child record instead of the user's transaction.
+- The SDK's retired `AccountBalanceQuery` silently disabled conservative mode and shutdown.
+
+Done earlier without keys:
 
 - `tsc --noEmit` passes for the whole project.
 - **Browser preview:**
@@ -397,7 +442,7 @@ Done without keys:
   - A good report passed policy. Because the payout could not be sent without keys, it was escalated as `payout_failed`, and no revenue was booked.
   - The books show the escrow as a liability.
 
-Needs keys (not yet run live): HBAR payments in and out, HCS publishing, HFS delivery, Claude grading, and the Bloxchain transactions.
+Not yet run live: an accepted report and its tester payout (needs an outside tester), Claude grading (needs `ANTHROPIC_API_KEY`), and the Bloxchain transactions (need Base Sepolia gas).
 
 ## Project layout
 
@@ -416,7 +461,10 @@ src/
     bloxchain/            governed Account core, escrow payouts, policy, results log
   instrumentation.ts      starts the worker on server boot
 scripts/
+  init-env.ts             generate missing keys into .env.local, resolve the agent account ID
   setup-hedera.ts         create HCS topics and the optional 2-of-2 treasury
+  create-test-account.ts  team test accounts (added to TEAM_ACCOUNTS)
+  smoke-test.ts           live end-to-end test against the running app
   cosign.ts               human co-signature for a scheduled treasury payout
   bloxchain/              deploy, configure, allowed payout, rejected actions, refund review
 docs/bloxchain.md         Bloxchain walkthrough with explorer links
