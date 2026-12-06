@@ -86,6 +86,21 @@ async function blobGet(pathname: string): Promise<{ raw: string; etag: string } 
   return entry;
 }
 
+/**
+ * The blob's current ETag from the Blob API, or null if it does not exist. Compare-and-swap
+ * must use this one: the ETag header on a content read can be transformed on the way
+ * (e.g. weakened by compression) and then never matches.
+ */
+async function blobEtag(pathname: string): Promise<string | null> {
+  const { head, BlobNotFoundError } = await import("@vercel/blob");
+  try {
+    return (await head(pathname)).etag;
+  } catch (err) {
+    if (err instanceof BlobNotFoundError) return null;
+    throw err;
+  }
+}
+
 /** Write a blob. With `ifMatch` it is a compare-and-swap; with `null` it only creates (fails if it exists). */
 async function blobPut(pathname: string, raw: string, ifMatch: string | null): Promise<void> {
   const { put } = await import("@vercel/blob");
@@ -123,7 +138,10 @@ async function blobMutate<D, T>(
   replacer?: Replacer,
 ): Promise<T> {
   for (let attempt = 0; ; attempt++) {
-    const cur = await blobGet(pathname);
+    // ETag first, then content: the content is that version or newer, so a stale read can
+    // only make the conditional write fail and retry, never overwrite a newer version.
+    const etag = await blobEtag(pathname);
+    const cur = etag ? await blobGet(pathname) : null;
     if (!cur && !fallback) throw new Error(`[store] ${pathname} is missing: seed the remote store first`);
     const doc = cur ? parse(cur.raw) : await fallback!();
     const before = cur ? JSON.stringify(doc, replacer) : null;
@@ -131,7 +149,7 @@ async function blobMutate<D, T>(
     const after = JSON.stringify(doc, replacer);
     if (after === before) return result;
     try {
-      await blobPut(pathname, after, cur?.etag ?? null);
+      await blobPut(pathname, after, cur ? etag : null);
       return result;
     } catch (err) {
       if (attempt < 10 && (await isConflict(err))) {
@@ -161,8 +179,7 @@ export function mutateJsonDoc<D, T>(
 /** Overwrite (or create) a remote document. Only for seeding. */
 export async function seedRemoteDoc(name: string, raw: string): Promise<void> {
   const pathname = name === "db.json" ? DB_DOC : `nexora/${name}`;
-  const cur = await blobGet(pathname).catch(() => null);
-  await blobPut(pathname, raw, cur?.etag ?? null);
+  await blobPut(pathname, raw, await blobEtag(pathname));
 }
 
 // ---------- public API ----------
