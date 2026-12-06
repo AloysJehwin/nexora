@@ -180,6 +180,8 @@ export interface AgentState {
   mode: "normal" | "conservative" | "shutdown";
   priceMultiplier: number;
   lastTickAt?: string;
+  /** Cross-instance tick lock on the remote store: one tick at a time, expires at `until`. */
+  tickLease?: { owner: string; startedAt: string; until: string };
   lastPaymentScanAt?: string;
   seenPaymentTxIds: string[];
   notices: AgentNotice[];
