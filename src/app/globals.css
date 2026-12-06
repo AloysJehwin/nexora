@@ -1,0 +1,52 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-paper: #f4f3ee;
+  --color-card: #fffefa;
+  --color-ink: #151514;
+  --color-muted: #6a6862;
+  --color-faint: #9c9a93;
+  --color-line: #dcd9cf;
+  --color-accent: #0e6b58;
+  --color-accent-soft: #dcefe8;
+  --color-held: #9a5b06;
+  --color-held-soft: #f6ead3;
+  --color-bad: #b02a1f;
+  --color-bad-soft: #f7e0dc;
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+html {
+  background: var(--color-paper);
+  color: var(--color-ink);
+}
+
+body {
+  font-family: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  font-feature-settings: "ss01";
+}
+
+.num {
+  font-family: var(--font-geist-mono), ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.rule-dashed {
+  background-image: linear-gradient(to right, var(--color-line) 50%, transparent 0);
+  background-size: 8px 1px;
+  background-repeat: repeat-x;
+  height: 1px;
+}
+
+@layer base {
+  input:not([type="checkbox"]):not([type="radio"]),
+  textarea,
+  select {
+    @apply w-full rounded-md border border-line bg-card px-3 py-2 text-[15px] outline-none transition focus:border-ink focus:ring-2 focus:ring-ink/10;
+  }
+
+  label {
+    @apply block text-sm font-medium;
+  }
+}
