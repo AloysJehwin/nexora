@@ -9,13 +9,18 @@ import { scheduleTreasuryPayout, sendHbar } from "../hedera/transfer";
 import { hbar, toHbar } from "../money";
 import { mutate, newId, newPaymentCode, readDb } from "../store";
 import type { Application, DbShape, Report, Role, Run, Tinybar } from "../types";
-import { gradeReport, intakeReview, REVIEWER_RUBRIC, synthesizeReport, TESTER_RUBRIC } from "./grader";
+import { gradeReport, intakeReview, intakeRules, REVIEWER_RUBRIC, synthesizeReport, TESTER_RUBRIC } from "./grader";
 import { recordLedger } from "./ledger";
+import { hbarUsd } from "./fx";
 import { decidePayout, refundTarget } from "./policy";
 import { currentReportPrice, escrowRemaining, quoteFor, slotsFor } from "./pricing";
 import { screenApplicant } from "./screening";
 import { maxSimilarity } from "./similarity";
+import { quoteLine, screenEvent, settleStage, step, trail } from "./trail";
 import { verifyUsage } from "./verify";
+import { AI_PERSONA_ORDER, AI_PERSONAS, cancelQueuedAiTests, startAiTests } from "./ai-testers";
+import { reserveIntake } from "./intake-limit";
+import { newBuilderKey } from "./verdict";
 
 /* ================================================================== */
 /* Inputs                                                              */
@@ -35,9 +40,14 @@ export const CreateRunInput = z.object({
   targetId: z.string().trim().max(64).optional(),
   tasks: lines(8),
   questions: lines(6),
-  testers: z.coerce.number().int().min(1).max(25),
+  testers: z.coerce.number().int().min(0).max(25),
   securityReview: z.boolean().default(false),
-});
+  aiTesters: z.coerce.number().int().min(0).max(3).default(0),
+  closesOn: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+}).refine((v) => v.testers + v.aiTesters >= 1, { message: "Ask for at least one human or AI tester." });
 export type CreateRunInput = z.infer<typeof CreateRunInput>;
 
 export const ApplyInput = z.object({
@@ -88,34 +98,90 @@ async function notice(level: "info" | "warn" | "critical", message: string, extr
 }
 
 /** Off-Hedera inference is mirrored into the ledger so the P&L includes it. */
-async function mirrorInference(runId: string | undefined, usd: number, receipt: string | undefined, note: string) {
+export async function mirrorInference(runId: string | undefined, usd: number, receipt: string | undefined, note: string) {
   if (usd <= 0) return;
-  const amount = Math.max(1, hbar(usd / env().HBAR_USD));
-  await recordLedger([{ runId, kind: "cost", category: "inference", amount, usd, mirrored: true, note: `${note} receipt=${receipt ?? "-"}` }]);
+  const { rate, source } = await hbarUsd();
+  const amount = Math.max(1, hbar(usd / rate));
+  const fx = `rate=${rate.toFixed(4)}USD/HBAR(${source})`;
+  await recordLedger([{ runId, kind: "cost", category: "inference", amount, usd, mirrored: true, note: `${note} receipt=${receipt ?? "-"} ${fx}` }]);
 }
+
+/** The inference cost of one Claude call, as a money chip on a workflow step. */
+export async function inferenceMoney(usd: number) {
+  if (usd <= 0) return undefined;
+  const { rate } = await hbarUsd();
+  return { amount: Math.max(1, hbar(usd / rate)), flow: "cost" as const, usd, label: "Claude inference" };
+}
+
+const errText = (err: unknown) => (err as Error).message.slice(0, 200);
 
 /* ================================================================== */
 /* 1. Quote + intake                                                    */
 /* ================================================================== */
 
-export async function createRun(raw: unknown): Promise<Run> {
+/**
+ * `client` (the caller's address) applies the per-visitor order cap; omit it for trusted callers.
+ * The returned `builderKey` is shown to the orderer once; only its hash is stored.
+ */
+export async function createRun(raw: unknown, opts: { client?: string } = {}): Promise<Run & { builderKey: string }> {
   const input = CreateRunInput.parse(raw);
   if (input.targetKind !== "none" && !(input.targetId && isAccountId(input.targetId))) {
     throw new Error("Give the Hedera ID (0.0.x) of the contract, topic or account testers must interact with, or choose 'none'.");
   }
+  if (input.closesOn) {
+    const today = new Date().toISOString().slice(0, 10);
+    const days = Math.round((Date.parse(input.closesOn) - Date.parse(today)) / 86_400_000);
+    if (!(days >= 1 && days <= 30)) throw new Error("Pick a closing day between tomorrow and 30 days from today.");
+  }
   const db = await readDb();
   if (db.agent.mode === "shutdown") throw new Error("Nexora has shut down gracefully and is not accepting new runs.");
+  reserveIntake(db.runs.map((r) => r.createdAt), opts.client);
 
-  const quote = quoteFor(input.testers, input.securityReview, db.agent.priceMultiplier);
+  const quote = quoteFor(input.testers, input.securityReview, db.agent.priceMultiplier, input.aiTesters);
   const draft = {
     product: { name: input.productName, url: input.productUrl, description: input.description },
     tasks: input.tasks,
     questions: input.questions,
   };
-  const intake = await intakeReview(draft);
+  const runId = newId("run");
+  await trail(runId, {
+    stage: "order",
+    title: `Order received: ${input.productName}`,
+    detail: `${input.testers} human tester(s)${input.aiTesters ? `, ${input.aiTesters} AI tester(s)` : ""}${input.securityReview ? " and a security review" : ""}, ${input.tasks.length} task(s), ${input.questions.length} question(s)${input.closesOn ? `, closes ${input.closesOn}` : ""}. Proof of use: ${input.targetKind === "none" ? "report content only" : `${input.targetKind.replace("hedera-", "")} ${input.targetId}`}.`,
+    via: ["builder"],
+  });
 
+  const ruled = intakeRules(draft);
+  await trail(runId, {
+    stage: "intake",
+    status: ruled ? "failed" : "done",
+    title: ruled ? `Policy rules refused the brief: ${ruled.reasonCode.replaceAll("_", " ")}` : "Policy rules passed: no circular revenue, no paid engagement",
+    detail: ruled ? ruled.notes : "Deterministic checks run before any model sees the brief.",
+    via: ["policy"],
+  });
+  let intake: Awaited<ReturnType<typeof intakeReview>>;
+  if (ruled) intake = { ...ruled, costUsd: 0 };
+  else {
+    const review = llmConfigured()
+      ? await step(runId, { stage: "intake", title: "Claude is reviewing the brief", detail: "Looks for harmful tasks, unclear work or a missing product. The brief is fenced as untrusted data.", via: ["claude"] })
+      : null;
+    try {
+      intake = await intakeReview(draft);
+    } catch (err) {
+      await review?.fail({ title: "Claude could not review the brief", detail: errText(err) });
+      throw err;
+    }
+    await review?.done({
+      status: intake.allowed ? "done" : "failed",
+      title: intake.allowed ? "Claude approved the brief" : `Claude refused the brief: ${intake.reasonCode.replaceAll("_", " ")}`,
+      detail: intake.notes,
+      money: await inferenceMoney(intake.costUsd),
+    });
+  }
+
+  const builder = newBuilderKey();
   const run: Run = {
-    id: newId("run"),
+    id: runId,
     code: newPaymentCode(),
     createdAt: new Date().toISOString(),
     status: intake.allowed ? "awaiting_payment" : "refused",
@@ -125,22 +191,43 @@ export async function createRun(raw: unknown): Promise<Run> {
     questions: input.questions,
     testersWanted: input.testers,
     securityReview: input.securityReview,
+    closesOn: input.closesOn,
     quote,
     intake: { allowed: intake.allowed, reasonCode: intake.reasonCode, notes: intake.notes, by: intake.by },
     adaptive: { screeningDepth: "standard", priceMultiplier: 1 },
+    builderKeyHash: builder.hash,
   };
   await mutate((d) => {
     d.runs.unshift(run);
   });
   await mirrorInference(run.id, intake.costUsd, intake.receipt, `intake review ${run.id}`);
-  await publishSafe("decisions", "run.intake", {
+  if (intake.allowed) {
+    await trail(run.id, { stage: "quote", title: `Quote issued: ${toHbar(quote.total)} ℏ`, detail: quoteLine(run), via: ["agent"], money: { amount: quote.total, flow: "in", label: "escrow due" } });
+  }
+  const intakeHcs = await publishSafe("decisions", "run.intake", {
     run: run.id,
     allowed: intake.allowed,
     reason: intake.reasonCode,
     by: intake.by,
     quote_hbar: toHbar(quote.total),
   });
-  return run;
+  await trail(run.id, {
+    stage: "intake",
+    status: intakeHcs ? "done" : "skipped",
+    title: intakeHcs ? "Intake decision published to HCS" : "Intake decision not published (HCS unavailable)",
+    detail: "Anyone can audit why an order was accepted or refused, and at what price.",
+    via: ["hcs"],
+    refs: { hcs: intakeHcs },
+  });
+  if (intake.allowed) {
+    await step(run.id, {
+      stage: "escrow",
+      title: "Waiting for the escrow payment",
+      detail: `Send ${toHbar(quote.total)} ℏ to ${agentConfigured() ? agent().accountId.toString() : "the agent account"} with memo ${run.code}. The agent watches the Mirror Node every ${Math.round(env().WORKER_INTERVAL_MS / 1000)} s.`,
+      via: ["mirror"],
+    });
+  }
+  return { ...run, builderKey: builder.key };
 }
 
 /* ================================================================== */
@@ -178,7 +265,8 @@ function rulesFor(run: Run, slots: number, review: boolean) {
     ],
     adaptive: `if the rejection rate passes ${e.REJECTION_RATE_THRESHOLD * 100}% after 3 decisions, screening deepens and the price per accepted report rises by ${e.PRICE_STEP * 100}%`,
     refunds: "unused escrow returns to the paying account when the run closes",
-    duration_hours: e.RUN_DURATION_HOURS,
+    ai_testers: (run.payment?.ai ?? 0) > 0 ? { passes: AI_PERSONA_ORDER.slice(0, run.payment?.ai ?? 0), reads_only: new URL(run.product.url).hostname, revenue: "recognized per delivered pass" } : undefined,
+    closes_at: run.closesAt,
   };
 }
 
@@ -212,12 +300,19 @@ export async function scanPayments(): Promise<number> {
       if (!run) return { kind: "none" }; // unrelated transfer; leave unseen so a later run code can't match it anyway
       d.agent.seenPaymentTxIds.push(txId);
       if (run.status !== "awaiting_payment") return { kind: "refund", run, reason: "duplicate_or_late_payment" };
-      const { slots, review } = slotsFor(run, t.credit);
-      if (slots < 1) return { kind: "refund", run, reason: "underpaid" };
+      const { slots, review, ai } = slotsFor(run, t.credit);
+      if (slots < 1 && ai < 1) return { kind: "refund", run, reason: "underpaid" };
       const openedAt = tsToIso(t.tx.consensus_timestamp);
       run.status = "open";
       run.openedAt = openedAt;
-      run.closesAt = new Date(new Date(openedAt).getTime() + env().RUN_DURATION_HOURS * 3600_000).toISOString();
+      // Close at the end of the builder's chosen day (UTC); without one, after the default duration.
+      const chosen = run.closesOn ? `${run.closesOn}T23:59:59.000Z` : null;
+      const fallback = new Date(new Date(openedAt).getTime() + env().RUN_DURATION_HOURS * 3600_000).toISOString();
+      run.closesAt = chosen && chosen > openedAt ? chosen : fallback;
+      d.aiTests ??= [];
+      for (const persona of AI_PERSONA_ORDER.slice(0, ai)) {
+        d.aiTests.push({ id: newId("ait"), runId: run.id, persona, status: "queued", queuedAt: openedAt });
+      }
       run.payment = {
         txId,
         payer: t.payer,
@@ -225,6 +320,7 @@ export async function scanPayments(): Promise<number> {
         consensusAt: openedAt,
         slots,
         review,
+        ai,
         outside: !env().TEAM_ACCOUNTS.includes(t.payer),
       };
       const rules = rulesFor(run, slots, review);
@@ -241,12 +337,42 @@ export async function scanPayments(): Promise<number> {
       continue;
     }
     if (action.kind === "refund") {
+      await trail(action.run.id, {
+        stage: action.run.status === "awaiting_payment" ? "escrow" : "settle",
+        status: "warn",
+        title: `Payment of ${toHbar(t.credit)} ℏ from ${t.payer} ${action.reason === "underpaid" ? "is below one tester place" : "arrived after the run opened"}: refunding it`,
+        detail: `Memo ${memo}. Money that cannot buy work goes straight back to the account that sent it.`,
+        via: ["mirror", "policy"],
+        refs: { txId, account: t.payer },
+      });
       await recordLedger([{ runId: action.run.id, kind: "escrow_in", category: "escrow", amount: t.credit, txId, counterparty: t.payer, note: `payment for ${action.run.id} (${action.reason})` }]);
       await refundEscrow(action.run.id, t.payer, t.credit, action.reason);
       continue;
     }
     const run = action.run;
-    await recordLedger([{ runId: run.id, kind: "escrow_in", category: "escrow", amount: t.credit, txId, counterparty: t.payer, note: `escrow for ${run.id}, ${run.payment!.slots} slots${run.payment!.review ? " + review" : ""}` }]);
+    const pay = run.payment!;
+    await settleStage(run.id, "escrow", {
+      title: `Escrow detected on the Mirror Node: ${toHbar(t.credit)} ℏ`,
+      detail: `From ${t.payer} with memo ${run.code}. ${pay.outside ? "Outside payer: this becomes revenue as reports are accepted." : "Team wallet: an internal run, never counted as outside revenue."}`,
+      via: ["mirror", "agent"],
+      refs: { txId, account: t.payer },
+    });
+    const [escrowLine] = await recordLedger([{ runId: run.id, kind: "escrow_in", category: "escrow", amount: t.credit, txId, counterparty: t.payer, note: `escrow for ${run.id}, ${pay.slots} slots${pay.review ? " + review" : ""}${pay.ai ? ` + ${pay.ai} AI` : ""}` }]);
+    await trail(run.id, {
+      stage: "escrow",
+      title: "Escrow booked as a liability, not revenue",
+      detail: `${pay.slots} tester place(s)${pay.review ? " and a security review" : ""}${pay.ai ? `, ${pay.ai} AI tester pass(es)` : ""} funded. Revenue is recognized one delivered report at a time; whatever is left is refunded at close.`,
+      via: ["agent", "hcs"],
+      refs: { hcs: escrowLine?.hcs },
+      money: { amount: t.credit, flow: "in", label: "escrow held" },
+    });
+    await trail(run.id, {
+      stage: "commit",
+      title: "Rules hashed",
+      detail: `Tasks, rubric, minimum score ${env().MIN_REPORT_SCORE}, screening, adaptive pricing and refund rules are frozen in sha256 ${run.rules!.hash.slice(0, 16)}…`,
+      via: ["agent"],
+      refs: { hash: run.rules!.hash },
+    });
     const hcs = await publishSafe("jobs", "run.opened", {
       run: run.id,
       payer: t.payer,
@@ -259,6 +385,29 @@ export async function scanPayments(): Promise<number> {
         const r = d.runs.find((x) => x.id === run.id);
         if (r?.rules) r.rules.hcs = hcs;
       });
+    }
+    await trail(run.id, {
+      stage: "commit",
+      status: hcs ? "done" : "failed",
+      title: hcs ? "Rules committed to HCS before recruiting" : "Could not publish the rules to HCS",
+      detail: hcs ? "Testers and the builder can check that grading follows exactly these rules; they cannot change after this point." : undefined,
+      via: ["hcs"],
+      refs: { hcs, hash: run.rules!.hash },
+    });
+    await step(run.id, {
+      stage: "recruit",
+      title: "Recruiting testers on the board",
+      detail: `${pay.slots} paid place(s), closes ${new Date(run.closesAt!).toUTCString()}. Applicants are screened on the Mirror Node as they apply.`,
+      via: ["agent"],
+    });
+    if (pay.ai) {
+      await trail(run.id, {
+        stage: "test",
+        title: `${pay.ai} AI tester(s) queued`,
+        detail: `${AI_PERSONA_ORDER.slice(0, pay.ai).map((p) => AI_PERSONAS[p].label).join(", ")}. They start right away and read only ${new URL(run.product.url).hostname}.`,
+        via: ["agent"],
+      });
+      void startAiTests();
     }
   }
   await mutate((d) => {
@@ -310,13 +459,16 @@ async function refundEscrow(runId: string, to: string, amount: Tinybar, reason: 
   // Refunds only ever go back to the account that paid. Late/duplicate payments refund to their own payer.
   const allowedTo = run?.payment?.payer ?? to;
   if (to !== allowedTo && reason !== "duplicate_or_late_payment") {
-    await publishSafe("decisions", "refund.blocked", { run: runId, to, reason: "refund_target_mismatch" });
+    const blocked = await publishSafe("decisions", "refund.blocked", { run: runId, to, reason: "refund_target_mismatch" });
+    await trail(runId, { stage: "settle", status: "failed", title: `Refund to ${to} blocked`, detail: "Refunds may only go to the account that paid the escrow.", via: ["policy", "hcs"], refs: { hcs: blocked } });
     return;
   }
+  const sending = await step(runId, { stage: "settle", title: `Refunding ${toHbar(amount)} ℏ to ${to}`, detail: `Reason: ${reason.replaceAll("_", " ")}. Refunds only ever go back to the paying account.`, via: ["hedera"] });
   try {
     const { txId } = await sendHbar(to, amount, `Nexora refund ${runId}`);
     await recordLedger([{ runId, kind: "refund", category: "escrow_refund", amount, txId, counterparty: to, note: `refund (${reason})` }]);
-    await publishSafe("decisions", "refund.sent", { run: runId, to, hbar: toHbar(amount), reason, tx: txId });
+    const sentHcs = await publishSafe("decisions", "refund.sent", { run: runId, to, hbar: toHbar(amount), reason, tx: txId });
+    await sending.done({ title: `Refunded ${toHbar(amount)} ℏ to ${to}`, via: ["hedera", "hcs"], refs: { txId, account: to, hcs: sentHcs }, money: { amount, flow: "refund", label: "unused escrow" } });
     if (run && reason !== "duplicate_or_late_payment") {
       await mutate((d) => {
         const r = d.runs.find((x) => x.id === runId);
@@ -324,6 +476,7 @@ async function refundEscrow(runId: string, to: string, amount: Tinybar, reason: 
       });
     }
   } catch (err) {
+    await sending.fail({ title: `Refund to ${to} failed`, detail: errText(err) });
     await publishSafe("decisions", "refund.failed", { run: runId, to, reason, error: (err as Error).message.slice(0, 120) });
     await mutate((d) => {
       const r = d.runs.find((x) => x.id === runId);
@@ -346,13 +499,26 @@ export async function applyToRun(raw: unknown): Promise<Application> {
   const mine = existing.find((a) => a.account === input.account);
   if (mine) return mine;
 
-  const screening = await screenApplicant({
-    run,
-    account: input.account,
-    role: input.role as Role,
-    existing,
-    agentAccount: agentConfigured() ? agent().accountId.toString() : "",
+  const screeningStep = await step(run.id, {
+    stage: "recruit",
+    subject: input.account,
+    title: `Screening applicant ${input.account}`,
+    detail: "Checking on the Mirror Node how old the account is, who first funded it and whether it clusters with other applicants.",
+    via: ["mirror", "policy"],
   });
+  let screening: Awaited<ReturnType<typeof screenApplicant>>;
+  try {
+    screening = await screenApplicant({
+      run,
+      account: input.account,
+      role: input.role as Role,
+      existing,
+      agentAccount: agentConfigured() ? agent().accountId.toString() : "",
+    });
+  } catch (err) {
+    await screeningStep.fail({ title: `Could not screen ${input.account}`, detail: errText(err) });
+    throw err;
+  }
   const app: Application = {
     id: newId("app"),
     runId: run.id,
@@ -369,7 +535,10 @@ export async function applyToRun(raw: unknown): Promise<Application> {
     d.applications.push(app);
     return app;
   });
-  if (saved !== app) return saved;
+  if (saved !== app) {
+    await screeningStep.done({ status: "skipped", title: `${input.account} had already applied` });
+    return saved;
+  }
   const hcs = await publishSafe("decisions", "applicant.screened", {
     run: run.id,
     account: app.account,
@@ -384,6 +553,8 @@ export async function applyToRun(raw: unknown): Promise<Application> {
       if (a) a.hcs = hcs;
     });
   }
+  const screened = screenEvent({ ...app, hcs });
+  await screeningStep.done({ status: screened.status, title: screened.title, detail: screened.detail, via: screened.via, refs: screened.refs });
   return { ...app, hcs: hcs ?? undefined };
 }
 
@@ -393,7 +564,7 @@ export async function applyToRun(raw: unknown): Promise<Application> {
 
 export async function submitReport(raw: unknown): Promise<Report> {
   const input = SubmitInput.parse(raw);
-  return mutate((d) => {
+  const report = await mutate((d) => {
     const run = d.runs.find((r) => r.id === input.runId);
     if (!run) throw new Error("Run not found.");
     if (run.status !== "open") throw new Error("This run is no longer accepting reports.");
@@ -417,6 +588,14 @@ export async function submitReport(raw: unknown): Promise<Report> {
     d.reports.push(report);
     return report;
   });
+  await trail(report.runId, {
+    stage: "test",
+    subject: report.account,
+    title: `Report received from ${report.account}`,
+    detail: `${report.role}, ${report.answers.length} answer(s), ${report.findings.split(/\s+/).filter(Boolean).length} words of findings${report.interactionTxId ? `, claims transaction ${report.interactionTxId}` : ""}. Queued for verification and grading.`,
+    via: ["tester"],
+  });
+  return report;
 }
 
 function reportText(r: Pick<Report, "answers" | "findings">): string {
@@ -437,12 +616,44 @@ export async function processReport(reportId: string): Promise<Report | null> {
     const snapshot = await readDb();
     const run = snapshot.runs.find((r) => r.id === claimed.runId)!;
 
+    const who = claimed.account;
+    const checking = await step(run.id, {
+      stage: "test",
+      subject: who,
+      title: `Checking on-chain usage for ${who}`,
+      detail: run.target.kind === "none" ? "This run has no on-chain step." : `Looking on the Mirror Node for a successful transaction from ${who} touching ${run.target.id} after the run opened. Report text is never trusted for this.`,
+      via: ["mirror"],
+    });
     const verification = await verifyUsage(run, claimed.account, claimed.interactionTxId);
+    await checking.done({
+      status: verification.status === "verified" || verification.status === "skipped" ? "done" : "warn",
+      title: `On-chain usage ${verification.status === "verified" ? "verified" : verification.status === "skipped" ? "not required" : verification.status.replaceAll("_", " ")}`,
+      detail: verification.detail,
+      refs: { txId: verification.txId },
+    });
+
     const others = snapshot.reports
       .filter((r) => r.runId === run.id && r.id !== claimed.id && r.submittedAt <= claimed.submittedAt)
       .map((r) => ({ id: r.id, text: reportText(r) }));
     const sim = maxSimilarity(reportText(claimed), others);
+    const dupLimit = env().DUPLICATE_SIMILARITY;
+    await trail(run.id, {
+      stage: "test",
+      subject: who,
+      status: sim.maxScore >= dupLimit ? "warn" : "done",
+      title: `Duplicate check: ${Math.round(sim.maxScore * 100)}% similar at most`,
+      detail: others.length ? `Compared with ${others.length} earlier report(s); the limit is ${Math.round(dupLimit * 100)}%.` : "First report on this run.",
+      via: ["policy"],
+    });
 
+    const rubric = claimed.role === "reviewer" ? REVIEWER_RUBRIC : TESTER_RUBRIC;
+    const grading = await step(run.id, {
+      stage: "test",
+      subject: who,
+      title: llmConfigured() ? `Claude is grading the report from ${who}` : `Grading the report from ${who} with the offline heuristic`,
+      detail: `Rubric: ${rubric.map((c) => c.name.replaceAll("_", " ")).join(", ")}. The report is fenced as untrusted data; Claude only proposes a score and code decides payment.`,
+      via: [llmConfigured() ? "claude" : "policy"],
+    });
     let grade: Report["grade"];
     let receipt: string | undefined;
     try {
@@ -450,8 +661,15 @@ export async function processReport(reportId: string): Promise<Report | null> {
       receipt = g.receipt;
       grade = { ...g };
       delete (grade as { receipt?: string }).receipt;
+      await grading.done({
+        status: grade.flags.length ? "warn" : "done",
+        title: `Graded ${grade.score}/100${grade.flags.length ? `, flagged ${grade.flags.join(", ").replaceAll("_", " ")}` : ""}`,
+        detail: `${grade.summary}${grade.bugs.length ? ` ${grade.bugs.length} bug(s) extracted.` : ""}`,
+        money: await inferenceMoney(grade.costUsd),
+      });
     } catch (err) {
       console.error("[grade] failed:", (err as Error).message);
+      await grading.fail({ title: "Grading failed", detail: errText(err) });
     }
     if (grade) await mirrorInference(run.id, grade.costUsd, receipt, `grading ${claimed.id}`);
 
@@ -470,6 +688,14 @@ export async function processReport(reportId: string): Promise<Report | null> {
     });
 
     const { decision, app } = decided;
+    await trail(run.id, {
+      stage: "test",
+      subject: who,
+      status: decision.outcome === "accept" ? "done" : decision.outcome === "reject" ? "warn" : "active",
+      title: `Policy decision: ${decision.outcome === "accept" ? "accept and pay" : decision.outcome === "reject" ? "reject, no payment" : "escalate to a human"} (${decision.reasonCode.replaceAll("_", " ")})`,
+      detail: `${decision.detail}${decision.outcome === "reject" ? " The builder is not charged for rejected reports." : ""}`,
+      via: ["policy"],
+    });
     let payoutTx: string | undefined;
     if (decision.outcome === "accept") payoutTx = await executePayout(decided.run, app, decided.report, decision.payout, decision.revenue, false);
     if (decision.outcome === "escalate") payoutTx = await escalatePayout(decided.run, app, decided.report, decision.payout, decision.revenue);
@@ -492,6 +718,7 @@ export async function processReport(reportId: string): Promise<Report | null> {
       const r = d.reports.find((x) => x.id === reportId);
       if (r?.decision && hcs) r.decision.hcs = hcs;
     });
+    await trail(run.id, { stage: "test", subject: who, status: hcs ? "done" : "skipped", title: hcs ? "Decision published to HCS" : "Decision not published (HCS unavailable)", detail: "Score, flags, usage proof, similarity and payout transaction, so the tester can see why.", via: ["hcs"], refs: { hcs } });
 
     await adaptRun(decided.run.id);
     await maybeAutoClose(decided.run.id);
@@ -509,28 +736,59 @@ export async function processReport(reportId: string): Promise<Report | null> {
 async function executePayout(run: Run, app: Application, report: Report, payout: Tinybar, revenue: Tinybar, operatorApproved: boolean): Promise<string | undefined> {
   const category = report.role === "reviewer" ? "reviewer_payout" : "tester_payout";
   const revenueCategory = report.role === "reviewer" ? "security_review" : "accepted_report";
+  const base = app.payoutRail === "base" && Boolean(app.evmAddress);
+  const usdc = Number((toHbar(payout) * (await hbarUsd()).rate).toFixed(2));
+  const paying = await step(run.id, {
+    stage: "pay",
+    subject: app.account,
+    title: base ? `Paying ${usdc} USDC to ${app.evmAddress} from the Bloxchain governed Account` : `Paying ${toHbar(payout)} ℏ to ${app.account} on Hedera`,
+    detail: base
+      ? "On Base Sepolia. The Account only lets the agent call transfer() on USDC; anything else is refused on-chain."
+      : `From the agent's own account${operatorApproved ? ", approved by the operator" : ""}. The payee is the screened applicant, never an address from the report.`,
+    via: [base ? "bloxchain" : "hedera"],
+  });
+  const recognize = async (lines: Parameters<typeof recordLedger>[0], txId: string) => {
+    const [rev] = await recordLedger(lines);
+    await trail(run.id, {
+      stage: "pay",
+      subject: app.account,
+      title: `Revenue recognized: ${toHbar(revenue)} ℏ, of which ${toHbar(revenue - payout)} ℏ is Nexora's margin`,
+      detail: `${toHbar(revenue)} ℏ moves from escrow to revenue; ${toHbar(payout)} ℏ was paid out (tx ${txId.slice(0, 18)}…). Inference and network fees come out of the margin.`,
+      via: ["agent", "hcs"],
+      refs: { hcs: rev?.hcs },
+      money: { amount: revenue - payout, flow: "revenue", label: "gross margin" },
+    });
+  };
   try {
-    if (app.payoutRail === "base" && app.evmAddress) {
+    if (base) {
       const { payTesterEvm } = await import("../bloxchain/escrow");
-      const usdc = Number((toHbar(payout) * env().HBAR_USD).toFixed(2));
       const res = await payTesterEvm(app.evmAddress as `0x${string}`, usdc);
       if (res.status !== "success") throw new Error(`Base payout reverted: ${res.txHash}`);
       await setPayout(report.id, { rail: "base", amount: payout, txId: res.txHash, explorerUrl: res.explorerUrl, status: "sent" });
-      await recordLedger([
-        { runId: run.id, kind: "revenue", category: revenueCategory, amount: revenue, counterparty: run.payment?.payer, note: `${report.id} accepted` },
-        { runId: run.id, kind: "cost", category: `${category}_base`, amount: payout, txId: res.txHash, counterparty: app.evmAddress, note: `${report.id} paid ${usdc} USDC on Base Sepolia via Bloxchain` },
-      ]);
+      await paying.done({ title: `Paid ${usdc} USDC on Base from the Bloxchain Account`, refs: { txId: res.txHash, url: res.explorerUrl, account: app.evmAddress }, money: { amount: payout, flow: "out", label: "tester payout" } });
+      await recognize(
+        [
+          { runId: run.id, kind: "revenue", category: revenueCategory, amount: revenue, counterparty: run.payment?.payer, note: `${report.id} accepted` },
+          { runId: run.id, kind: "cost", category: `${category}_base`, amount: payout, txId: res.txHash, counterparty: app.evmAddress, note: `${report.id} paid ${usdc} USDC on Base Sepolia via Bloxchain` },
+        ],
+        res.txHash,
+      );
       return res.txHash;
     }
     const memo = operatorApproved ? `Nexora ${run.id} payout (operator approved)` : `Nexora ${run.id} payout`;
     const { txId } = await sendHbar(app.account, payout, memo);
     await setPayout(report.id, { rail: "hedera", amount: payout, txId, status: "sent" });
-    await recordLedger([
-      { runId: run.id, kind: "revenue", category: revenueCategory, amount: revenue, counterparty: run.payment?.payer, note: `${report.id} accepted` },
-      { runId: run.id, kind: "cost", category, amount: payout, txId, counterparty: app.account, note: `${report.id} payout` },
-    ]);
+    await paying.done({ title: `Paid ${toHbar(payout)} ℏ to ${app.account}`, refs: { txId, account: app.account }, money: { amount: payout, flow: "out", label: "tester payout" } });
+    await recognize(
+      [
+        { runId: run.id, kind: "revenue", category: revenueCategory, amount: revenue, counterparty: run.payment?.payer, note: `${report.id} accepted` },
+        { runId: run.id, kind: "cost", category, amount: payout, txId, counterparty: app.account, note: `${report.id} payout` },
+      ],
+      txId,
+    );
     return txId;
   } catch (err) {
+    await paying.fail({ title: "Payout failed, escalated to the operator", detail: errText(err) });
     await setPayout(report.id, { rail: app.payoutRail === "base" ? "base" : "hedera", amount: payout, status: "failed", error: (err as Error).message });
     await mutate((d) => {
       const r = d.reports.find((x) => x.id === report.id);
@@ -546,10 +804,12 @@ async function executePayout(run: Run, app: Application, report: Report, payout:
 async function escalatePayout(run: Run, app: Application, report: Report, payout: Tinybar, revenue: Tinybar): Promise<string | undefined> {
   if (!env().NEXORA_TREASURY_ACCOUNT_ID) {
     await notice("warn", `Payout of ${toHbar(payout)} HBAR for ${report.id} is above the cap and waits for operator approval.`, { run: run.id, report: report.id });
+    await trail(run.id, { stage: "pay", subject: app.account, status: "active", title: `Payout of ${toHbar(payout)} ℏ held for operator approval`, detail: `Above the ${env().PAYOUT_CAP_HBAR} ℏ hot-wallet cap. A human must approve it.`, via: ["policy", "operator"] });
     return undefined;
   }
   try {
     const { scheduleId, txId } = await scheduleTreasuryPayout(app.account, payout, `Nexora ${run.id} payout (needs co-sign)`);
+    await trail(run.id, { stage: "pay", subject: app.account, status: "active", title: `Payout of ${toHbar(payout)} ℏ scheduled for human co-signature`, detail: `Hedera scheduled transaction ${scheduleId} from the 2-of-2 treasury. It executes once the human key signs.`, via: ["hedera", "operator"], refs: { txId } });
     await setPayout(report.id, { rail: "hedera-scheduled", amount: payout, scheduleId, txId, status: "scheduled" });
     await recordLedger([
       { runId: run.id, kind: "revenue", category: report.role === "reviewer" ? "security_review" : "accepted_report", amount: revenue, counterparty: run.payment?.payer, note: `${report.id} accepted (scheduled payout)` },
@@ -585,6 +845,7 @@ export async function approveHeldPayout(reportId: string): Promise<string | unde
     return { run: structuredClone(run), app: structuredClone(app), report: structuredClone(r), payout, revenue };
   });
   if (!ctx) return undefined;
+  await trail(ctx.run.id, { stage: "pay", subject: ctx.app.account, title: "Operator approved the held payout", via: ["operator"] });
   const tx = await executePayout(ctx.run, ctx.app, ctx.report, ctx.payout, ctx.revenue, true);
   await publishSafe("decisions", "report.operator_approved", { run: ctx.run.id, report: reportId, payout_tx: tx });
   return tx;
@@ -607,6 +868,13 @@ async function adaptRun(runId: string) {
     return { rate, multiplier: run.adaptive.priceMultiplier };
   });
   if (changed) {
+    await trail(runId, {
+      stage: "test",
+      status: "warn",
+      title: `Adaptive rule fired: ${(changed.rate * 100).toFixed(0)}% of reports rejected`,
+      detail: `Screening is now deep (accounts must be a day old, one applicant per funding parent) and the price per accepted report is ×${changed.multiplier}, as the committed rules allow.`,
+      via: ["policy", "hcs"],
+    });
     await notice(
       "warn",
       `Run ${runId}: rejection rate ${(changed.rate * 100).toFixed(0)}% passed the threshold. Screening is now deep and the price per accepted report is ×${changed.multiplier}, as the committed rules allow.`,
@@ -664,14 +932,15 @@ async function adaptAgent() {
 /* 6. Close: deliver report on HFS, refund unused escrow, post P&L       */
 /* ================================================================== */
 
-async function maybeAutoClose(runId: string) {
+export async function maybeAutoClose(runId: string) {
   const db = await readDb();
   const run = db.runs.find((r) => r.id === runId);
   if (!run || run.status !== "open" || !run.payment) return;
   const accepted = db.reports.filter((r) => r.runId === runId && r.status === "accepted");
   const testersDone = accepted.filter((r) => r.role === "tester").length >= run.payment.slots;
   const reviewDone = !run.payment.review || accepted.some((r) => r.role === "reviewer");
-  if (testersDone && reviewDone) await closeRun(runId, "all_slots_filled");
+  const aiDone = (db.aiTests ?? []).filter((t) => t.runId === runId).every((t) => t.status !== "queued" && t.status !== "running");
+  if (testersDone && reviewDone && aiDone) await closeRun(runId, "all_slots_filled");
 }
 
 export async function closeRun(runId: string, reason: string): Promise<void> {
@@ -682,49 +951,97 @@ export async function closeRun(runId: string, reason: string): Promise<void> {
     return structuredClone(r);
   });
   if (!run) return;
+  await cancelQueuedAiTests(runId);
 
   const db = await readDb();
   const reports = db.reports.filter((r) => r.runId === runId);
   const accepted = reports.filter((r) => r.status === "accepted");
+  const aiDone = (db.aiTests ?? []).filter((t) => t.runId === runId && t.status === "done");
   const runLedger = db.ledger.filter((l) => l.runId === runId);
   const sum = (pred: (l: (typeof runLedger)[number]) => boolean) => runLedger.filter(pred).reduce((a, l) => a + l.amount, 0);
   const revenue = sum((l) => l.kind === "revenue");
   const payouts = sum((l) => l.kind === "cost" && !l.mirrored);
-  const inference = sum((l) => l.kind === "cost" && Boolean(l.mirrored));
 
   const stats = {
     "Reports received": reports.length,
     "Reports accepted": accepted.length,
     "Reports rejected": reports.filter((r) => r.status === "rejected").length,
     "Applicants screened": db.applications.filter((a) => a.runId === runId).length,
+    "AI tester passes": aiDone.length,
     "Rules hash (HCS)": run.rules?.hash ?? "-",
     "Closed because": reason,
   };
 
+  await settleStage(runId, "recruit", {
+    title: `Recruiting closed: ${reason.replaceAll("_", " ")}`,
+    detail: `${stats["Applicants screened"]} applicant(s) screened, ${reports.length} report(s) received, ${accepted.length} accepted.`,
+    via: ["agent"],
+  });
+
+  const useClaude = llmConfigured() && (accepted.length > 0 || aiDone.length > 0);
+  const sources = [accepted.length ? `${accepted.length} accepted human report(s)` : "", aiDone.length ? `${aiDone.length} AI tester pass(es)` : ""].filter(Boolean).join(" and ");
+  const writing = await step(runId, {
+    stage: "deliver",
+    title: useClaude ? `Claude is writing the final report from ${sources}` : "Writing the final report",
+    detail: useClaude ? "Merges duplicate issues across human and AI testers, ranks them by severity and shows who found each." : "No accepted reports to synthesize, so the template report is used.",
+    via: [useClaude ? "claude" : "agent"],
+  });
   let markdown = "";
   try {
-    const s = await synthesizeReport(run, accepted, stats);
+    const s = await synthesizeReport(run, accepted, stats, aiDone);
     markdown = s.markdown;
     await mirrorInference(runId, s.costUsd, s.receipt, `final report ${runId}`);
+    await writing.done({ title: "Final report written", detail: `${markdown.split(/\s+/).length} words for the builder.`, money: await inferenceMoney(s.costUsd) });
   } catch (err) {
     markdown = `# Nexora test report: ${run.product.name}\n\nReport synthesis failed: ${(err as Error).message}\n`;
+    await writing.fail({ title: "Report synthesis failed; a stub was delivered", detail: errText(err) });
   }
   const hash = sha256(markdown);
   let fileId: string | undefined;
   if (agentConfigured()) {
+    // HFS charges for bytes x lifetime (about 1.8 HBAR per KB on testnet), so a full report would cost
+    // more than a small run earns. The file is a short receipt carrying the report's sha256; the report
+    // itself is served on the run page and its hash is also anchored on HCS.
+    const storing = await step(runId, {
+      stage: "deliver",
+      title: "Storing the delivery receipt on Hedera File Service",
+      detail: "A short file with the report's sha256, so anyone can check the report on this page against it.",
+      via: ["hfs"],
+    });
     try {
-      fileId = (await storeFile(markdown, `Nexora report ${runId}`)).fileId;
+      const receipt = [
+        "Nexora delivery receipt",
+        `run: ${runId}`,
+        `product: ${run.product.name.slice(0, 80)}`,
+        `url: ${run.product.url.slice(0, 200)}`,
+        `closed: ${new Date().toISOString()} (${reason})`,
+        `report_sha256: ${hash}`,
+        `report_bytes: ${Buffer.byteLength(markdown, "utf8")}`,
+        `human_reports: ${accepted.length} accepted of ${reports.length}`,
+        `ai_passes: ${aiDone.length}${aiDone.length ? ` (readiness ${aiDone.map((t) => t.readiness ?? "-").join(", ")})` : ""}`,
+        `rules_sha256: ${run.rules?.hash ?? "-"}`,
+        `report: /runs/${runId}/report`,
+      ].join("\n");
+      fileId = (await storeFile(receipt, `Nexora receipt ${runId}`)).fileId;
+      await storing.done({ title: `Delivery receipt stored on HFS as ${fileId}`, detail: `${Buffer.byteLength(receipt, "utf8")} bytes, with the report's sha256.`, refs: { fileId, hash } });
     } catch (err) {
       console.error("[hfs] store failed:", (err as Error).message);
+      await storing.fail({ title: "HFS storage failed; the report is still on this page", detail: errText(err) });
     }
   }
   const deliveredHcs = await publishSafe("jobs", "run.delivered", { run: runId, file: fileId, report_sha256: hash, accepted: accepted.length, reason });
+  await trail(runId, { stage: "deliver", status: deliveredHcs ? "done" : "skipped", title: deliveredHcs ? "Delivery published to HCS with the report's sha256" : "Delivery not published (HCS unavailable)", via: ["hcs"], refs: { hcs: deliveredHcs, hash, fileId } });
 
   const remaining = escrowRemaining(await readDb(), runId);
   const payer = refundTarget(run);
   if (remaining > 0 && payer) await refundEscrow(runId, payer, remaining, reason);
+  else await trail(runId, { stage: "settle", status: "skipped", title: "No unused escrow to refund", detail: "Every escrowed HBAR paid for accepted work.", via: ["agent"] });
 
-  await publishSafe("ledger", "run.pnl", {
+  // Re-read the ledger here: the final report's own Claude call was mirrored after the snapshot above.
+  const inference = (await readDb()).ledger
+    .filter((l) => l.runId === runId && l.kind === "cost" && Boolean(l.mirrored))
+    .reduce((a, l) => a + l.amount, 0);
+  const pnlHcs = await publishSafe("ledger", "run.pnl", {
     run: runId,
     escrow_hbar: toHbar(run.payment?.amount ?? 0),
     revenue_hbar: toHbar(revenue),
@@ -734,14 +1051,24 @@ export async function closeRun(runId: string, reason: string): Promise<void> {
     margin_hbar: toHbar(revenue - payouts - inference),
     note: "network fees reconciled from Mirror Node",
   });
+  await trail(runId, {
+    stage: "settle",
+    status: pnlHcs ? "done" : "skipped",
+    title: `Run P&L posted to the HCS ledger: ${toHbar(revenue - payouts - inference).toFixed(4)} ℏ margin`,
+    detail: `Revenue ${toHbar(revenue)} ℏ, paid to people ${toHbar(payouts)} ℏ, Claude inference ${toHbar(inference).toFixed(4)} ℏ. Network fees are reconciled from the Mirror Node on the Books page.`,
+    via: ["agent", "hcs"],
+    refs: { hcs: pnlHcs },
+    money: { amount: revenue - payouts - inference, flow: "revenue", label: "run margin" },
+  });
 
   await mutate((d) => {
     const r = d.runs.find((x) => x.id === runId);
     if (!r) return;
     r.status = "closed";
     r.closedAt = new Date().toISOString();
-    r.delivery = { fileId, hash, hcs: deliveredHcs, markdown };
+    r.delivery = { fileId, hash, hcs: deliveredHcs, markdown, fileKind: fileId ? "receipt" : undefined };
   });
+  await trail(runId, { stage: "settle", title: "Run closed", detail: "Report delivered, testers paid, unused escrow returned.", via: ["agent"] });
 }
 
 /* ================================================================== */
@@ -789,6 +1116,7 @@ export async function tick(): Promise<void> {
   ticking = true;
   try {
     await scanPayments().catch((e) => console.error("[tick] payments:", (e as Error).message));
+    await startAiTests().catch((e) => console.error("[tick] ai testers:", (e as Error).message));
     const db = await readDb();
     const stale = Date.now() - 5 * 60_000;
     for (const r of db.reports) {
