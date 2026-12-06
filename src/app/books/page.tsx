@@ -79,13 +79,13 @@ async function BooksView() {
           <dl className="mt-3 space-y-2 text-sm">
             {Object.entries(books.costsByCategory).map(([k, v]) => <Row key={k} k={CATEGORY_LABEL[k] ?? k} v={fmtHbar(v)} />)}
             <Row k="Hedera network fees (Mirror Node)" v={fmtHbar(networkFees, 4)} />
-            {books.overhead ? <Row k="Overhead" v={fmtHbar(books.overhead)} /> : null}
+            {books.overhead ? <Row k="Overhead (funding team test accounts)" v={fmtHbar(books.overhead)} /> : null}
           </dl>
           <div className="rule-dashed my-4" />
           <dl className="space-y-2 text-sm">
             <Row k="Gross billings (escrow received)" v={fmtHbar(books.escrowIn)} />
             <Row k="Net revenue after pass-through" v={fmtHbar(books.revenue - (books.costsByCategory.tester_payout ?? 0) - (books.costsByCategory.tester_payout_base ?? 0) - (books.costsByCategory.reviewer_payout ?? 0))} />
-            <Row k="Starting capital (one labelled seed)" v={fmtHbar(books.seed)} />
+            <Row k="Starting capital (not revenue)" v={fmtHbar(books.seed)} />
           </dl>
         </Card>
 
