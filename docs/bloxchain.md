@@ -99,11 +99,12 @@ Put these in `.env.local` (or `.env`; both are gitignored). Private keys are nev
 ## Run order
 
 ```bash
+pnpm tsx scripts/bloxchain/00-gas.ts                     # balances; --eth-to-agent=0.002 splits gas from the owner
 pnpm tsx scripts/bloxchain/01-mint.ts --dry-run          # read-only: RPC, catalog, contracts (no keys needed)
 pnpm tsx scripts/bloxchain/01-mint.ts                    # mint; then set BLOX_ACCOUNT_ADDRESS
 pnpm tsx scripts/bloxchain/02-configure.ts --check       # read-only: current policy, plan, readiness
 pnpm tsx scripts/bloxchain/02-configure.ts               # guard batch + role batch, then readiness
-# send USDC to the Account (faucet.circle.com -> your wallet -> the Account address)
+pnpm tsx scripts/bloxchain/00-gas.ts --usdc-to-account=5  # owner moves Circle test USDC into the Account
 pnpm tsx scripts/bloxchain/03-allowed-payout.ts 0xTester 0.5
 pnpm tsx scripts/bloxchain/04-rejected.ts --simulate     # decode both refusals, send nothing
 pnpm tsx scripts/bloxchain/04-rejected.ts                # mine both refusals
