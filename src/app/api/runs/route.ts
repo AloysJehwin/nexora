@@ -1,3 +1,4 @@
+import { clientFrom, IntakeLimitError } from "@/lib/agent/intake-limit";
 import { createRun } from "@/lib/agent/runs";
 import { readDb } from "@/lib/store";
 import { agentAccountId } from "@/lib/view";
@@ -14,14 +15,16 @@ export async function GET() {
 
 export async function POST(req: Request) {
   try {
-    const run = await createRun(await req.json());
+    const run = await createRun(await req.json(), { client: clientFrom(req.headers) });
     return Response.json({
       id: run.id,
       status: run.status,
       intake: run.intake,
+      // Shown once: send it to POST /api/runs/{id}/verdict after delivery. Only its hash is stored.
+      builder_key: run.builderKey,
       pay: run.status === "awaiting_payment" ? { to: agentAccountId(), amount_tinybar: run.quote.total, memo: run.code } : null,
     }, { status: run.status === "refused" ? 422 : 201 });
   } catch (err) {
-    return Response.json({ error: (err as Error).message }, { status: 400 });
+    return Response.json({ error: (err as Error).message }, { status: err instanceof IntakeLimitError ? 429 : 400 });
   }
 }
