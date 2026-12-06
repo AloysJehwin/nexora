@@ -33,7 +33,7 @@ Two hacks worth noting. Storing a whole report on HFS cost 11.25 HBAR, about 1.8
 | Field | Value |
 |---|---|
 | GitHub | https://github.com/AloysJehwin/nexora |
-| Live demo | _Vercel URL: added at deploy_ |
+| Live demo | https://nexora-ruddy-xi.vercel.app |
 | Demo video | upload the final MP4 (2–4 min) |
 | Agent account | https://hashscan.io/testnet/account/0.0.11758477 |
 | Ledger topic | https://hashscan.io/testnet/topic/0.0.11758483 |

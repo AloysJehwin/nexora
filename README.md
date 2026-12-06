@@ -2,7 +2,7 @@
 
 Nexora is an agent that runs paid user tests for products. It has its own Hedera account and does the full job by itself.
 
-**Live demo:** _Vercel URL: added at deploy_
+**Live demo:** https://nexora-ruddy-xi.vercel.app
 
 Who uses it:
 
