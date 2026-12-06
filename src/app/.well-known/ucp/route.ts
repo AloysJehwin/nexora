@@ -20,6 +20,21 @@ export async function GET() {
         payment: { rail: "HBAR transfer with memo", price_per_accepted_report_hbar: e.PRICE_PER_REPORT_HBAR, refund: "unused escrow refunded to payer" },
       },
       { id: "list_open_runs", method: "GET", endpoint: `${e.PUBLIC_BASE_URL}/api/runs` },
+      { id: "run_status", method: "GET", endpoint: `${e.PUBLIC_BASE_URL}/api/runs/{id}` },
+      {
+        id: "apply_as_tester",
+        method: "POST",
+        endpoint: `${e.PUBLIC_BASE_URL}/api/runs/{id}/apply`,
+        input: { account: "0.0.x (your own Hedera account; payouts go only here)", role: "tester|reviewer", payoutRail: "hedera|base", evmAddress: "0x... (base rail only)" },
+        earns: { tester_payout_hbar: e.TESTER_PAYOUT_HBAR, reviewer_payout_hbar: e.REVIEWER_PAYOUT_HBAR },
+      },
+      {
+        id: "submit_report",
+        method: "POST",
+        endpoint: `${e.PUBLIC_BASE_URL}/api/runs/{id}/reports`,
+        input: { account: "0.0.x", interactionTxId: "optional tx id of your on-chain use of the product", answers: [{ question: "string", answer: "string" }], findings: "string (40+ chars)" },
+      },
+      { id: "report_status", method: "GET", endpoint: `${e.PUBLIC_BASE_URL}/api/reports/{id}` },
     ],
   });
 }
