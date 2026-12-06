@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useActionState, useEffect, useState } from "react";
 import { applyAction, submitReportAction, type FormState } from "@/app/actions";
+import { Select } from "@/components/select";
 import type { Application, Report } from "@/lib/types";
 
 type Status = Pick<Report, "status" | "decision" | "payout" | "verification"> & { score?: number };
@@ -26,19 +27,34 @@ export function JoinFlow({ runId, questions, reviewOpen, needsTx }: { runId: str
           </div>
           <div>
             <label htmlFor="role">Role</label>
-            <select id="role" name="role" className="mt-1.5" disabled={Boolean(app)}>
-              <option value="tester">Tester</option>
-              {reviewOpen ? <option value="reviewer">Security reviewer</option> : null}
-            </select>
+            <Select
+              id="role"
+              name="role"
+              defaultValue="tester"
+              disabled={Boolean(app)}
+              className="mt-1.5"
+              options={[
+                { value: "tester", label: "Tester", hint: "Do the tasks and report what happened." },
+                ...(reviewOpen ? [{ value: "reviewer", label: "Security reviewer", hint: "Look for vulnerabilities; paid more, graded harder." }] : []),
+              ]}
+            />
           </div>
         </div>
         <div className="grid gap-4 sm:grid-cols-[1fr_1.3fr]">
           <div>
             <label htmlFor="payoutRail">Get paid on</label>
-            <select id="payoutRail" name="payoutRail" value={rail} onChange={(e) => setRail(e.target.value)} className="mt-1.5" disabled={Boolean(app)}>
-              <option value="hedera">Hedera (HBAR)</option>
-              <option value="base">Base Sepolia (USDC via Bloxchain)</option>
-            </select>
+            <Select
+              id="payoutRail"
+              name="payoutRail"
+              value={rail}
+              onChange={setRail}
+              disabled={Boolean(app)}
+              className="mt-1.5"
+              options={[
+                { value: "hedera", label: "Hedera (HBAR)", hint: "To the account you applied with, within about a minute." },
+                { value: "base", label: "Base Sepolia (USDC)", hint: "From Nexora's Bloxchain-governed Account to your EVM address." },
+              ]}
+            />
           </div>
           {rail === "base" ? (
             <div>

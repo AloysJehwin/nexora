@@ -1,10 +1,12 @@
-/** Minimal Markdown renderer for agent-written reports (headings, lists, tables, bold, code). Escapes all HTML. */
+/** Minimal Markdown renderer for agent-written reports (headings, lists, tables, bold, italic, code). Escapes all HTML. */
 
 function inline(text: string): React.ReactNode[] {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  // Italic needs non-word characters around the underscores, so snake_case identifiers stay plain text.
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`|(?<!\w)_[^_\n]+_(?!\w))/g);
   return parts.map((p, i) => {
     if (p.startsWith("**") && p.endsWith("**")) return <strong key={i}>{p.slice(2, -2)}</strong>;
-    if (p.startsWith("`") && p.endsWith("`")) return <code key={i} className="num rounded bg-line/50 px-1 text-[0.9em]">{p.slice(1, -1)}</code>;
+    if (p.startsWith("`") && p.endsWith("`")) return <code key={i} className="num break-all rounded bg-line/50 px-1 text-[0.9em]">{p.slice(1, -1)}</code>;
+    if (p.length > 2 && p.startsWith("_") && p.endsWith("_")) return <em key={i}>{p.slice(1, -1)}</em>;
     return p;
   });
 }
@@ -55,5 +57,5 @@ export function Markdown({ source }: { source: string }) {
     if (line.trim()) out.push(<p key={`p${i}`} className="my-3 leading-relaxed">{inline(line)}</p>);
     i++;
   }
-  return <div>{out}</div>;
+  return <div className="[overflow-wrap:anywhere]">{out}</div>;
 }

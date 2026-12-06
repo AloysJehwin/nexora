@@ -1,14 +1,19 @@
 import Link from "next/link";
+import { cookies } from "next/headers";
 import { notFound } from "next/navigation";
 import { connection } from "next/server";
 import { Suspense } from "react";
-import { AutoRefresh } from "@/components/auto-refresh";
 import { Copy } from "@/components/copy";
+import { RunWorkflow } from "@/components/run-workflow";
+import { TesterRoster } from "@/components/tester-roster";
+import { VerdictForm } from "@/components/verdict-form";
 import { AccountLink, Badge, Card, Hbar, HcsLink, Label, StatusBadge, TxLink, short } from "@/components/ui";
 import { hashscan } from "@/lib/config";
 import { fmtHbar, toHbar } from "@/lib/money";
 import { escrowRemaining } from "@/lib/agent/pricing";
+import { builderCookie, builderKeyMatches, verdictLine } from "@/lib/agent/verdict";
 import { agentAccountId, loadDb } from "@/lib/view";
+import { workflowSnapshot } from "@/lib/workflow";
 
 type Props = { params: Promise<{ id: string }> };
 
@@ -30,21 +35,21 @@ async function RunView({ params }: Props) {
   const reports = db.reports.filter((r) => r.runId === id).sort((a, b) => b.submittedAt.localeCompare(a.submittedAt));
   const ledger = db.ledger.filter((l) => l.runId === id);
   const sum = (f: (l: (typeof ledger)[number]) => boolean) => ledger.filter(f).reduce((a, l) => a + l.amount, 0);
-  const live = run.status === "awaiting_payment" || run.status === "open" || run.status === "closing" || reports.some((r) => r.status === "pending" || r.status === "processing");
   const agentId = agentAccountId();
   const accepted = reports.filter((r) => r.status === "accepted");
+  const workflow = workflowSnapshot(db, id)!;
+  const aiTests = (db.aiTests ?? []).filter((t) => t.runId === id);
 
   return (
     <div className="space-y-8">
-      {live ? <AutoRefresh seconds={4} /> : null}
       <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-3">
-            <h1 className="text-3xl font-semibold tracking-tight">{run.product.name}</h1>
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-3">
+            <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">{run.product.name}</h1>
             <StatusBadge s={run.status} />
           </div>
-          <div className="mt-1.5 flex flex-wrap gap-x-4 text-sm text-muted">
-            <a href={run.product.url} target="_blank" rel="noreferrer" className="underline decoration-line">{run.product.url}</a>
+          <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-sm text-muted">
+            <a href={run.product.url} target="_blank" rel="noreferrer" className="break-all underline decoration-line">{run.product.url}</a>
             <span className="num">{run.id}</span>
             <span>ordered {new Date(run.createdAt).toLocaleString()}</span>
           </div>
@@ -81,11 +86,12 @@ async function RunView({ params }: Props) {
             <div className="rounded-md border border-dashed border-line p-4 text-sm">
               <Label>Quote</Label>
               <div className="mt-3 space-y-1.5">
-                <Line k={`${run.testersWanted} × accepted report`} v={fmtHbar(run.quote.pricePerReport * run.testersWanted)} />
+                {run.testersWanted ? <Line k={`${run.testersWanted} × accepted report`} v={fmtHbar(run.quote.pricePerReport * run.testersWanted)} /> : null}
+                {run.quote.aiTesters ? <Line k={`${run.quote.aiTesters} × AI tester pass`} v={fmtHbar((run.quote.aiTesterPrice ?? 0) * run.quote.aiTesters)} /> : null}
                 {run.securityReview ? <Line k="Security review" v={fmtHbar(run.quote.reviewPrice)} /> : null}
                 <div className="rule-dashed my-2" />
                 <Line k="Escrow" v={fmtHbar(run.quote.total)} strong />
-                <Line k="Tester payout each" v={fmtHbar(run.quote.testerPayout)} />
+                {run.testersWanted > 0 ? <Line k="Tester payout each" v={fmtHbar(run.quote.testerPayout)} /> : null}
                 {run.quote.priceMultiplier !== 1 ? <Line k="Adaptive price factor" v={`×${run.quote.priceMultiplier}`} /> : null}
               </div>
               <p className="mt-4 flex items-center gap-2 text-xs text-muted"><span className="h-1.5 w-1.5 animate-pulse rounded-full bg-held" /> waiting for payment…</p>
@@ -93,6 +99,10 @@ async function RunView({ params }: Props) {
           </div>
         </Card>
       ) : null}
+
+      <TesterRoster run={run} apps={apps} reports={reports} aiTests={aiTests} />
+
+      <RunWorkflow initial={workflow} />
 
       {run.payment ? (
         <Card className="grid gap-6 p-5 sm:grid-cols-2 lg:grid-cols-4">
@@ -120,8 +130,8 @@ async function RunView({ params }: Props) {
               <Label>Delivered report</Label>
               <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
                 {run.delivery.fileId ? (
-                  <a href={hashscan("file", run.delivery.fileId)} target="_blank" rel="noreferrer" className="num underline decoration-line">HFS {run.delivery.fileId}</a>
-                ) : <span className="text-muted">stored locally (HFS unavailable)</span>}
+                  <a href={hashscan("file", run.delivery.fileId)} target="_blank" rel="noreferrer" className="num underline decoration-line">{run.delivery.fileKind === "receipt" ? "HFS receipt" : "HFS"} {run.delivery.fileId}</a>
+                ) : <span className="text-muted">on this page (no HFS file)</span>}
                 <span className="num text-muted">sha256 {short(run.delivery.hash, 14)}</span>
                 <HcsLink hcs={run.delivery.hcs} />
               </div>
@@ -136,6 +146,31 @@ async function RunView({ params }: Props) {
             <Line k="Refunded" v={run.refund?.status === "sent" ? fmtHbar(run.refund.amount) : "—"} />
           </div>
           {run.refund?.txId ? <p className="mt-3 text-xs text-muted">Refund to <AccountLink id={run.refund.to} />: <TxLink id={run.refund.txId} /></p> : null}
+          {run.verdict ? (
+            <>
+              <div className="rule-dashed my-4" />
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
+                <Label>Builder&apos;s verdict</Label>
+                <span className="num">{verdictLine(run.verdict)}</span>
+                {run.verdict.outside ? null : <Badge tone="held">team wallet</Badge>}
+                <HcsLink hcs={run.verdict.hcs} />
+              </div>
+            </>
+          ) : run.builderKeyHash ? (
+            <>
+              <div className="rule-dashed my-4" />
+              {builderKeyMatches(run, (await cookies()).get(builderCookie(run.id))?.value) ? (
+                <>
+                  <Label>Was it worth it?</Label>
+                  <div className="mt-3">
+                    <VerdictForm runId={run.id} paid={sum((l) => l.kind === "revenue") > 0 ? fmtHbar(sum((l) => l.kind === "revenue")) : undefined} />
+                  </div>
+                </>
+              ) : (
+                <p className="text-sm text-muted">Waiting for the builder&apos;s verdict: one rating and a would-you-pay-again answer, published on Hedera.</p>
+              )}
+            </>
+          ) : null}
         </Card>
       ) : null}
 
@@ -173,7 +208,27 @@ async function RunView({ params }: Props) {
       {reports.length > 0 ? (
         <section>
           <h2 className="mb-3 font-semibold">Reports and decisions</h2>
-          <Card className="overflow-x-auto">
+          <div className="space-y-3 md:hidden">
+            {reports.map((r) => (
+              <Card key={r.id} className="space-y-2 p-4 text-sm">
+                <div className="flex items-center justify-between gap-3">
+                  <span><AccountLink id={r.account} /> <span className="text-xs text-muted">{r.role}</span></span>
+                  <StatusBadge s={r.status} />
+                </div>
+                <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted">
+                  <span>usage: {r.verification ? r.verification.status.replaceAll("_", " ") : "…"}</span>
+                  <span>score: <span className="num text-ink">{r.grade ? r.grade.score : "…"}</span></span>
+                  {r.payout ? <span>paid <span className="num text-ink">{fmtHbar(r.payout.amount)}</span></span> : null}
+                </div>
+                {r.decision ? <p className="text-muted"><span className="text-ink">{r.decision.reasonCode.replaceAll("_", " ")}</span> · {r.decision.detail}</p> : <p className="text-muted">grading…</p>}
+                <div className="flex flex-wrap gap-3">
+                  {r.payout?.txId ? <TxLink id={r.payout.txId} label="payout tx" /> : null}
+                  <HcsLink hcs={r.decision?.hcs} />
+                </div>
+              </Card>
+            ))}
+          </div>
+          <Card className="hidden overflow-x-auto md:block">
             <table className="w-full text-sm">
               <thead className="text-left text-[11px] uppercase tracking-wider text-muted">
                 <tr className="border-b border-line">
@@ -209,9 +264,9 @@ async function RunView({ params }: Props) {
 
 function PayRow({ k, v, suffix }: { k: string; v: string; suffix?: string }) {
   return (
-    <div className="flex items-center gap-3">
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
       <dt className="w-24 text-sm text-muted">{k}</dt>
-      <dd className="num flex items-center gap-2 text-lg">
+      <dd className="num flex min-w-0 items-center gap-2 break-all text-base sm:text-lg">
         {v} {suffix ? <span className="text-sm text-muted">{suffix}</span> : null}
         <Copy value={v} />
       </dd>
