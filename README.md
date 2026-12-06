@@ -25,7 +25,7 @@ Built for ETHGlobal Agentic Markets (Building from Scratch track):
 - **Hedera: Most Profitable Agent**
 - **ParticleCS: Best Governed Agentic App with Bloxchain Protocol**
 
-> **Status:** live on Hedera testnet, and the end-to-end smoke test passes on-chain; see [Live on testnet](#live-on-testnet). Still pending: Claude grading (needs an API key), the Bloxchain account on Base Sepolia (needs gas), and runs with outside builders and testers.
+> **Status:** live on Hedera testnet, and the end-to-end smoke test passes on-chain. The Bloxchain governed Account is live on Base Sepolia, and its allowed, rejected and time-locked actions have all run on-chain. See [Live on testnet](#live-on-testnet). Still pending: Claude grading (needs an API key) and runs with outside builders and testers.
 
 ## Live on testnet
 
@@ -48,6 +48,24 @@ Internal smoke test (`scripts/smoke-test.ts`), paid from a team wallet listed in
 | Unused escrow refunded to the payer | [refund tx](https://hashscan.io/testnet/transaction/0.0.11758477-1796543631-479963922), `refund.sent` and `ledger.refund` |
 
 The agent's starting capital is 100 testnet HBAR from the Hedera faucet. It is booked as starting capital, not revenue, after a check on the Mirror Node.
+
+### Bloxchain on Base Sepolia
+
+Governed Account [`0x24677144ADbA1C27B6D2753ddD3FBa4e56545470`](https://sepolia.basescan.org/address/0x24677144ADbA1C27B6D2753ddD3FBa4e56545470), minted from the official BasicFactory. The payout and refund went to team test wallets, so this is an internal demo, not customer activity. Each event is also on the HCS decisions topic, at the sequence number shown.
+
+| Step | Account decided | Tx | HCS |
+|---|---|---|---|
+| Account minted (owner, agent as Broadcaster, separate recovery, 1-day time lock) | minted | [0x49b7d959…](https://sepolia.basescan.org/tx/0x49b7d959edaf054e4a2aebd454b5e5c0f3f97be6640065d7010ff9f93875b840) | #5 |
+| Guard batch: USDC is the only target for `transfer`; `approve` registered with no role grant | COMPLETED | [0x038d9d19…](https://sepolia.basescan.org/tx/0x038d9d199d8ff999a1887e818618b867cba93eb1509db18fbda0e3dc8d56be99) | #6 |
+| Role batch: `PAYOUT_AGENT` created, agent added, narrow grants | COMPLETED | [0x41f93d15…](https://sepolia.basescan.org/tx/0x41f93d1526b77d77f85a66ddeee43e231ac0b0ffca9e5a6f83453dd0d041f4d3) | #7 |
+| **Allowed:** agent pays 0.5 USDC to a tester | COMPLETED, USDC `Transfer` | [0xdc2a20e3…](https://sepolia.basescan.org/tx/0xdc2a20e3b31265852433a39936255ab42d1d395bb796632e93f39f6fed77d17b) | #8 |
+| **Rejected:** agent tries to move WETH | reverted `TargetNotWhitelisted` | [0x33c1d01a…](https://sepolia.basescan.org/tx/0x33c1d01ad270825ec8db26c21450f982cf65cf26ee48cd12964d2689c9aba15a) | #9 |
+| **Rejected:** agent tries `approve()` on USDC | reverted `NoPermission` | [0x65691c03…](https://sepolia.basescan.org/tx/0x65691c031e96dfdb1b6d08278435f6504c02a2b500669a418926f985a74f0e48) | #10 |
+| Refund of 0.25 USDC requested, held by the time lock | PENDING | [0x876e20a6…](https://sepolia.basescan.org/tx/0x876e20a6c7767f83b2aae8fab403c3c4e67a6ec3fc342ca67fb352a5e186e3a6) | #11 |
+| Owner cancels it | CANCELLED, nothing moved | [0x9886ee53…](https://sepolia.basescan.org/tx/0x9886ee53af17a75c64672debe6de03944b25bf7c9311361dabc4d51b0891e949) | #12 |
+| Refund requested again | PENDING | [0xa90eb3b8…](https://sepolia.basescan.org/tx/0xa90eb3b8f81f0bf5844616cabfb764d9383e01f9a80e0262fa722d48f9a99a7b) | #13 |
+| **Rejected:** owner approves before the release time | reverted `BeforeReleaseTime` | [0xda2fbcc2…](https://sepolia.basescan.org/tx/0xda2fbcc2b3acfb3d5dd052c10682b91610b55231a0ba62f61e3720d23027b4c6) | #14 |
+| Owner signs the approval, agent submits it | COMPLETED, 0.25 USDC sent | [0x6e4f9d64…](https://sepolia.basescan.org/tx/0x6e4f9d64b1747424f5bf00eebc52e57ff6fe01231df4cf4a845d562bc64b3145) | #15 |
 
 ---
 
@@ -279,7 +297,7 @@ The agent changes what it does as its situation changes. Each change is publishe
 | Runway below `RUNWAY_WARN_DAYS` (7) | **Conservative mode**: new quotes are priced at ×(1 + step) |
 | Runway below `RUNWAY_FLOOR_DAYS` (2) | **Graceful shutdown**: no new runs, every open escrow refunded to its payer, shutdown notice on HCS |
 
-Runway in days = (account balance − open escrow liabilities) / `FIXED_COST_PER_DAY_HBAR`. The balance comes from `AccountBalanceQuery`, and the escrow still owed to open runs is subtracted so the agent never counts customer money as its own. The price rise for a run is part of the rules committed at open, so testers and builders see it before they join.
+Runway in days = (account balance − open escrow liabilities) / `FIXED_COST_PER_DAY_HBAR`. The balance comes from the Mirror Node (the SDK's `AccountBalanceQuery` is retired), and the escrow still owed to open runs is subtracted so the agent never counts customer money as its own. The price rise for a run is part of the rules committed at open, so testers and builders see it before they join.
 
 ## Bloxchain governed payouts
 
@@ -297,7 +315,7 @@ Allowed and rejected actions, enforced on-chain:
 - **Allowed:** the agent pays an accepted tester in USDC. This is the same call `processReport` makes for Base-rail payouts (`src/lib/bloxchain/escrow.ts`, `payTesterEvm`).
 - **Rejected (target):** the agent tries to move WETH, which is not whitelisted. The account reverts with `TargetNotWhitelisted`.
 - **Rejected (selector):** the agent tries `approve` on USDC. No role holds that action, so the account reverts with `NoPermission`.
-- **Review before settle:** a refund goes through the account's time-locked path. It waits as `PENDING` until the owner approves it after the time lock (at least 1 day) or cancels it. An early approval is refused on-chain with `BeforeReleaseTime`.
+- **Review before settle:** a refund goes through the account's time-locked path. It waits as `PENDING` until the owner approves it after the time lock (at least 1 day) or cancels it. An early approval is refused on-chain with `BeforeReleaseTime`. By Bloxchain's design, an approval the owner signs (and the agent submits) is accepted before the release time: the owner's signature is the review. The live demo used that path to settle the refund the same day.
 
 Network: Base Sepolia (84532). The account is minted from the official BasicFactory `0xd0b7fb73518a6f02a06213c909ecb9f410c48da8` from `@bloxchain/contracts` 2.0.0 and `@bloxchain/sdk` 2.0.2. USDC is Circle's Base Sepolia token `0x036CbD53842c5426634e7929541eC2318f3dCF7e`.
 
@@ -442,7 +460,9 @@ Done earlier without keys:
   - A good report passed policy. Because the payout could not be sent without keys, it was escalated as `payout_failed`, and no revenue was booked.
   - The books show the escrow as a liability.
 
-Not yet run live: an accepted report and its tester payout (needs an outside tester), Claude grading (needs `ANTHROPIC_API_KEY`), and the Bloxchain transactions (need Base Sepolia gas).
+**Live on Base Sepolia** (see [Bloxchain on Base Sepolia](#bloxchain-on-base-sepolia)): mint, both policy batches, the allowed USDC payout, both rejections, and the refund request, cancel, early-approval refusal and signed approval all ran on-chain. Every script checked the Account's inner record, not just the receipt. All 11 events reached the HCS decisions topic once each (sequences 5 to 15, read back from the Mirror Node).
+
+Not yet run live: an accepted report and its tester payout (needs an outside tester), and Claude grading (needs `ANTHROPIC_API_KEY`).
 
 ## Project layout
 
