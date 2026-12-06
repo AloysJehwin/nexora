@@ -19,6 +19,7 @@ export interface MirrorTx {
   memo_base64?: string;
   entity_id?: string | null;
   charged_tx_fee?: number;
+  nonce?: number; // 0 = the user's transaction; >0 = child records (e.g. auto account creation)
   transfers?: MirrorTransfer[];
 }
 
@@ -76,7 +77,9 @@ export async function getAccount(id: string): Promise<MirrorAccount | null> {
 export async function getTransaction(txId: string): Promise<MirrorTx | null> {
   try {
     const r = await get<{ transactions: MirrorTx[] }>(`/api/v1/transactions/${encodeURIComponent(txId)}`);
-    return r.transactions.find((t) => t.result === "SUCCESS") ?? r.transactions[0] ?? null;
+    // One transaction ID can carry child records (nonce > 0); the user's own transaction is nonce 0.
+    const own = r.transactions.filter((t) => (t.nonce ?? 0) === 0);
+    return own.find((t) => t.result === "SUCCESS") ?? own[0] ?? r.transactions[0] ?? null;
   } catch (err) {
     if (err instanceof MirrorNotFound) return null;
     throw err;
@@ -86,7 +89,7 @@ export async function getTransaction(txId: string): Promise<MirrorTx | null> {
 /** Page through transactions involving an account. */
 export async function listTransactions(
   account: string,
-  opts: { order?: "asc" | "desc"; after?: string; type?: string; maxPages?: number; limit?: number } = {},
+  opts: { order?: "asc" | "desc"; after?: string; from?: string; type?: string; maxPages?: number; limit?: number } = {},
 ): Promise<MirrorTx[]> {
   const params = new URLSearchParams({
     "account.id": account,
@@ -94,7 +97,10 @@ export async function listTransactions(
     limit: String(opts.limit ?? 100),
   });
   if (opts.type) params.set("transactiontype", opts.type);
-  if (opts.after) params.set("timestamp", `gt:${opts.after}`);
+  if (opts.after) params.append("timestamp", `gt:${opts.after}`);
+  // Oldest-first queries need a lower bound: without one the Mirror Node scans from an old window
+  // and returns an empty first page.
+  if (opts.from) params.append("timestamp", `gte:${opts.from}`);
   let next: string | null = `/api/v1/transactions?${params.toString()}`;
   const out: MirrorTx[] = [];
   let pages = 0;
@@ -124,7 +130,11 @@ export async function incomingTransfers(account: string, afterTs?: string) {
  * for auto-created accounts it is the first sender. Returns null if unknown.
  */
 export async function fundingParent(account: string): Promise<string | null> {
-  const txs = await listTransactions(account, { order: "asc", maxPages: 1, limit: 10 });
+  const acct = await getAccount(account);
+  if (!acct?.created_timestamp) return null;
+  // Start a second before creation: an auto-created account's funding transfer shares its timestamp.
+  const from = `${Number(acct.created_timestamp.split(".")[0]) - 1}.000000000`;
+  const txs = await listTransactions(account, { order: "asc", from, maxPages: 2, limit: 10 });
   for (const t of txs) {
     if (t.result !== "SUCCESS") continue;
     const payer = payerOf(t);
