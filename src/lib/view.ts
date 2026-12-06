@@ -4,6 +4,7 @@ import { computeRunway, type Runway } from "./agent/runs";
 import { agent } from "./hedera/client";
 import { feesPaidBy } from "./hedera/mirror";
 import { readDb } from "./store";
+import { HEDERA_LIST_USD, type Prices, type UnitCosts } from "./economics";
 import type { DbShape } from "./types";
 
 /** Read-side helpers for pages. Network reads are cached briefly in memory. */
@@ -50,4 +51,43 @@ export async function booksSnapshot(db: DbShape) {
 
 export async function loadDb() {
   return readDb();
+}
+
+/**
+ * Unit costs for the business model. Claude costs are averaged from Nexora's own mirrored ledger
+ * lines when there are any; otherwise the last live measurement is used and marked as such.
+ */
+export function unitCosts(db: DbShape, rate: number): { costs: UnitCosts; prices: Prices; source: Record<"grade" | "intake" | "synth", string> } {
+  const mirrored = db.ledger.filter((l) => l.kind === "cost" && l.mirrored && typeof l.usd === "number");
+  const avg = (prefix: string) => {
+    const xs = mirrored.filter((l) => l.note.startsWith(prefix)).map((l) => l.usd!);
+    return xs.length ? { v: xs.reduce((a, b) => a + b, 0) / xs.length, n: xs.length } : null;
+  };
+  const grade = avg("grading ");
+  const intake = avg("intake review");
+  const synth = avg("final report");
+  const e = env();
+  return {
+    costs: {
+      // Fallbacks: one live claude-opus-5-5 grading call and intake review measured on 2026-12-06; synthesis estimated.
+      gradeUsd: grade?.v ?? 0.0333,
+      intakeUsd: intake?.v ?? 0.0054,
+      synthUsd: synth?.v ?? 0.1,
+      hcsUsd: HEDERA_LIST_USD.hcsMessage,
+      transferUsd: HEDERA_LIST_USD.cryptoTransfer,
+      fileUsd: HEDERA_LIST_USD.fileCreate, // one short receipt file per run, no appends
+    },
+    prices: {
+      pricePerReport: e.PRICE_PER_REPORT_HBAR,
+      testerPayout: e.TESTER_PAYOUT_HBAR,
+      reviewPrice: e.REVIEW_PRICE_HBAR,
+      reviewerPayout: e.REVIEWER_PAYOUT_HBAR,
+      hbarUsd: rate,
+    },
+    source: {
+      grade: grade ? `average of ${grade.n} graded report(s) in the ledger` : "one live grading call, 2026-12-06",
+      intake: intake ? `average of ${intake.n} intake review(s) in the ledger` : "one live intake review, 2026-12-06",
+      synth: synth ? `average of ${synth.n} final report(s) in the ledger` : "estimate until the first Claude-written report",
+    },
+  };
 }
