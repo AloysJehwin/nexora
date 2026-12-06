@@ -5,11 +5,18 @@ function inline(text: string): React.ReactNode[] {
   const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`|(?<!\w)_[^_\n]+_(?!\w))/g);
   return parts.map((p, i) => {
     if (p.startsWith("**") && p.endsWith("**")) return <strong key={i}>{p.slice(2, -2)}</strong>;
-    if (p.startsWith("`") && p.endsWith("`")) return <code key={i} className="num break-all rounded bg-line/50 px-1 text-[0.9em]">{p.slice(1, -1)}</code>;
+    if (p.startsWith("`") && p.endsWith("`")) return <code key={i} className="num rounded bg-line/50 px-1 text-[0.9em]">{p.slice(1, -1)}</code>;
     if (p.length > 2 && p.startsWith("_") && p.endsWith("_")) return <em key={i}>{p.slice(1, -1)}</em>;
     return p;
   });
 }
+
+/** Cells this short (severity, counts, names) stay on one line so the long columns get the width. */
+const SHORT_CELL = 24;
+const plain = (text: string) => text.replace(/\*\*|`|(?<!\w)_|_(?!\w)/g, "");
+
+// Prose is capped at a readable line length; tables use the full page width like every other page.
+const PROSE = "max-w-4xl";
 
 export function Markdown({ source }: { source: string }) {
   const lines = source.split("\n");
@@ -26,10 +33,11 @@ export function Markdown({ source }: { source: string }) {
       }
       const [head, ...body] = rows;
       out.push(
-        <div key={`t${i}`} className="my-4 overflow-x-auto">
-          <table className="w-full border-collapse text-sm">
-            <thead><tr>{head?.map((c, j) => <th key={j} className="border-b border-line px-3 py-2 text-left font-medium">{inline(c)}</th>)}</tr></thead>
-            <tbody>{body.map((r, k) => <tr key={k} className="border-b border-line/60">{r.map((c, j) => <td key={j} className="px-3 py-2 align-top">{inline(c)}</td>)}</tr>)}</tbody>
+        <div key={`t${i}`} className="my-5 overflow-x-auto">
+          {/* break-word, not "anywhere": "anywhere" lets the browser squeeze columns down to a few characters. */}
+          <table className="w-full border-collapse text-sm [overflow-wrap:break-word]">
+            <thead><tr>{head?.map((c, j) => <th key={j} className="whitespace-nowrap border-b border-line px-3 py-2 text-left font-medium">{inline(c)}</th>)}</tr></thead>
+            <tbody>{body.map((r, k) => <tr key={k} className="border-b border-line/60">{r.map((c, j) => <td key={j} className={`px-3 py-2 align-top ${plain(c).length <= SHORT_CELL ? "whitespace-nowrap" : ""}`}>{inline(c)}</td>)}</tr>)}</tbody>
           </table>
         </div>,
       );
@@ -38,13 +46,13 @@ export function Markdown({ source }: { source: string }) {
     if (/^\s*[-*] /.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\s*[-*] /.test(lines[i])) items.push(lines[i++].replace(/^\s*[-*] /, ""));
-      out.push(<ul key={`u${i}`} className="my-3 list-disc space-y-1 pl-6">{items.map((t, k) => <li key={k}>{inline(t)}</li>)}</ul>);
+      out.push(<ul key={`u${i}`} className={`my-3 list-disc space-y-1 pl-6 ${PROSE}`}>{items.map((t, k) => <li key={k}>{inline(t)}</li>)}</ul>);
       continue;
     }
     if (/^\s*\d+\. /.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\s*\d+\. /.test(lines[i])) items.push(lines[i++].replace(/^\s*\d+\. /, ""));
-      out.push(<ol key={`o${i}`} className="my-3 list-decimal space-y-1 pl-6">{items.map((t, k) => <li key={k}>{inline(t)}</li>)}</ol>);
+      out.push(<ol key={`o${i}`} className={`my-3 list-decimal space-y-1 pl-6 ${PROSE}`}>{items.map((t, k) => <li key={k}>{inline(t)}</li>)}</ol>);
       continue;
     }
     const h = line.match(/^(#{1,4}) (.*)/);
@@ -54,7 +62,7 @@ export function Markdown({ source }: { source: string }) {
       i++;
       continue;
     }
-    if (line.trim()) out.push(<p key={`p${i}`} className="my-3 leading-relaxed">{inline(line)}</p>);
+    if (line.trim()) out.push(<p key={`p${i}`} className={`my-3 leading-relaxed ${PROSE}`}>{inline(line)}</p>);
     i++;
   }
   return <div className="[overflow-wrap:anywhere]">{out}</div>;
