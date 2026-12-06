@@ -20,6 +20,8 @@ function empty(): DbShape {
     reports: [],
     ledger: [],
     agent: { mode: "normal", priceMultiplier: 1, seenPaymentTxIds: [], notices: [] },
+    trail: [],
+    aiTests: [],
   };
 }
 
