@@ -4,7 +4,6 @@ import { connection } from "next/server";
 import { Suspense } from "react";
 import { Markdown } from "@/components/markdown";
 import { Card, HcsLink, short } from "@/components/ui";
-import { hashscan } from "@/lib/config";
 import { loadDb } from "@/lib/view";
 
 type Props = { params: Promise<{ id: string }> };
@@ -24,11 +23,11 @@ async function ReportView({ params }: Props) {
   const run = db.runs.find((r) => r.id === id);
   if (!run?.delivery) notFound();
   return (
-    <div className="mx-auto max-w-3xl">
+    <div>
       <Link href={`/runs/${run.id}`} className="text-sm text-muted hover:text-ink">← run {run.id}</Link>
       <Card className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-1 px-4 py-3 text-xs text-muted">
         <span>Proof:</span>
-        {run.delivery.fileId ? <a href={hashscan("file", run.delivery.fileId)} target="_blank" rel="noreferrer" className="num underline">HFS {run.delivery.fileId}</a> : null}
+        {run.delivery.fileId ? <span className="num" title="Hedera File Service file. HashScan has no file pages; the HCS message links to the delivery record.">HFS {run.delivery.fileId}</span> : null}
         <span className="num">sha256 {short(run.delivery.hash, 16)}</span>
         <HcsLink hcs={run.delivery.hcs} />
       </Card>

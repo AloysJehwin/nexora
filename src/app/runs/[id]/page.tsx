@@ -8,7 +8,6 @@ import { RunWorkflow } from "@/components/run-workflow";
 import { TesterRoster } from "@/components/tester-roster";
 import { VerdictForm } from "@/components/verdict-form";
 import { AccountLink, Badge, Card, Hbar, HcsLink, Label, StatusBadge, TxLink, short } from "@/components/ui";
-import { hashscan } from "@/lib/config";
 import { fmtHbar, toHbar } from "@/lib/money";
 import { escrowRemaining } from "@/lib/agent/pricing";
 import { builderCookie, builderKeyMatches, verdictLine } from "@/lib/agent/verdict";
@@ -130,7 +129,7 @@ async function RunView({ params }: Props) {
               <Label>Delivered report</Label>
               <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
                 {run.delivery.fileId ? (
-                  <a href={hashscan("file", run.delivery.fileId)} target="_blank" rel="noreferrer" className="num underline decoration-line">{run.delivery.fileKind === "receipt" ? "HFS receipt" : "HFS"} {run.delivery.fileId}</a>
+                  <span className="num" title="Hedera File Service file. HashScan has no file pages; the HCS message links to the delivery record.">{run.delivery.fileKind === "receipt" ? "HFS receipt" : "HFS"} {run.delivery.fileId}</span>
                 ) : <span className="text-muted">on this page (no HFS file)</span>}
                 <span className="num text-muted">sha256 {short(run.delivery.hash, 14)}</span>
                 <HcsLink hcs={run.delivery.hcs} />
