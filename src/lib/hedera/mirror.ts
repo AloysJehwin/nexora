@@ -157,3 +157,10 @@ export async function feesPaidBy(account: string, afterTs?: string): Promise<{ t
   }
   return { total, count };
 }
+
+/** The network's own HBAR/USD rate (the exchange-rate file every fee is priced from). */
+export async function exchangeRateUsd(): Promise<number | null> {
+  const body = await get<{ current_rate?: { cent_equivalent: number; hbar_equivalent: number } }>("/api/v1/network/exchangerate");
+  const r = body.current_rate;
+  return r && r.hbar_equivalent > 0 ? r.cent_equivalent / r.hbar_equivalent / 100 : null;
+}
