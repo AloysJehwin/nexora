@@ -108,3 +108,60 @@ export async function text(opts: {
     receipt: receiptOf(response.id, response.model, response.usage),
   };
 }
+
+/**
+ * A structured-output call that may read public web pages first (the server-side web_fetch tool),
+ * limited to one domain and a page budget. Used by AI testers. Long server-tool turns can stop with
+ * `pause_turn`; the turn is sent back so the server continues it.
+ */
+export async function explore<S extends z.ZodType>(opts: {
+  schema: S;
+  system: string;
+  instruction: string;
+  allowedDomain: string;
+  maxPages: number;
+  effort?: "low" | "medium" | "high";
+  model?: string;
+  pageTokens?: number;
+}): Promise<LlmResult<z.infer<S>> & { pages: string[]; fetchErrors: string[] }> {
+  const model = opts.model ?? env().NEXORA_MODEL;
+  // Server-side fallback is used where the default model supports it; other models are called plainly.
+  const fallback = model.startsWith("claude-opus") ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const } : {};
+  const messages: Anthropic.Beta.BetaMessageParam[] = [{ role: "user", content: opts.instruction }];
+  const pages: string[] = [];
+  const fetchErrors: string[] = [];
+  let costUsd = 0;
+  for (let turn = 0; turn < 4; turn++) {
+    const response = await anthropic().beta.messages.parse({
+      model,
+      max_tokens: 16000,
+      ...fallback,
+      system: opts.system,
+      tools: [{ type: "web_fetch_20260209", name: "web_fetch", allowed_domains: [opts.allowedDomain], max_uses: opts.maxPages, max_content_tokens: opts.pageTokens ?? 8000 }],
+      output_config: { effort: opts.effort ?? "medium", format: betaZodOutputFormat(opts.schema) },
+      messages,
+    });
+    costUsd += costOf(response.model, response.usage);
+    for (const b of response.content) {
+      if (b.type !== "web_fetch_tool_result") continue;
+      if (b.content.type === "web_fetch_result") {
+        if (!pages.includes(b.content.url)) pages.push(b.content.url);
+      } else fetchErrors.push(b.content.error_code);
+    }
+    if (response.stop_reason === "pause_turn") {
+      messages.push({ role: "assistant", content: response.content as Anthropic.Beta.BetaContentBlockParam[] });
+      continue;
+    }
+    if (response.stop_reason === "refusal") throw new LlmRefusal(`model declined: ${response.stop_details?.category ?? "unknown"}`);
+    if (!response.parsed_output) throw new Error(`no structured output (stop_reason=${response.stop_reason})`);
+    return {
+      data: response.parsed_output as z.infer<S>,
+      model: response.model,
+      costUsd,
+      receipt: receiptOf(response.id, response.model, response.usage),
+      pages,
+      fetchErrors,
+    };
+  }
+  throw new Error("the AI tester did not finish within four turns");
+}
