@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { agentConfigured, env, llmConfigured, topicsConfigured } from "../config";
-import { agent, isAccountId } from "../hedera/client";
+import { agent, isAccountId, normalizeTxId } from "../hedera/client";
 import { publishSafe } from "../hedera/hcs";
 import { storeFile } from "../hedera/hfs";
-import { incomingTransfers, isoToTs, tsToIso } from "../hedera/mirror";
+import { getAccount, getTransaction, incomingTransfers, isoToTs, payerOf, tsToIso } from "../hedera/mirror";
 import { scheduleTreasuryPayout, sendHbar } from "../hedera/transfer";
 import { hbar, toHbar } from "../money";
 import { mutate, newId, newPaymentCode, readDb } from "../store";
@@ -265,6 +265,43 @@ export async function scanPayments(): Promise<number> {
     d.agent.lastPaymentScanAt = new Date().toISOString();
   });
   return handled;
+}
+
+/**
+ * Book a capital movement that is not customer business, after checking it on the Mirror Node:
+ *  - "seed": HBAR that arrived without a run code (e.g. the testnet faucet) becomes starting capital,
+ *    never revenue.
+ *  - "internal": HBAR the agent sent to a TEAM_ACCOUNTS wallet (e.g. funding a test account) becomes
+ *    overhead, so it lowers the margin instead of disappearing from the books.
+ * The principal is booked here; the network fee is already counted from charged_tx_fee.
+ */
+export async function bookCapitalMovement(input: { kind: "seed" | "internal"; txId: string; note?: string }): Promise<void> {
+  const txId = normalizeTxId(input.txId);
+  const tx = await getTransaction(txId);
+  if (!tx || tx.result !== "SUCCESS") throw new Error(`Transaction ${txId} not found or not successful.`);
+  const me = agent().accountId.toString();
+  const db = await readDb();
+  if (db.ledger.some((l) => l.txId === txId && (l.kind === "seed" || l.kind === "overhead" || l.kind === "escrow_in"))) {
+    throw new Error(`Transaction ${txId} is already booked.`);
+  }
+  const net = (tx.transfers ?? []).filter((x) => x.account === me).reduce((a, x) => a + x.amount, 0);
+  if (input.kind === "seed") {
+    if (net <= 0) throw new Error("Not an incoming transfer to the agent.");
+    const from = payerOf(tx);
+    if (from === me) throw new Error("The agent paid this transaction itself.");
+    await mutate((d) => {
+      if (!d.agent.seenPaymentTxIds.includes(txId)) d.agent.seenPaymentTxIds.push(txId);
+    });
+    await recordLedger([{ kind: "seed", category: "starting_capital", amount: net, txId, counterparty: from, note: input.note ?? "Starting capital" }]);
+    return;
+  }
+  if (payerOf(tx) !== me) throw new Error("The agent did not send this transaction.");
+  const team = new Set(env().TEAM_ACCOUNTS);
+  const sent = (tx.transfers ?? []).filter((x) => x.amount > 0 && team.has(x.account));
+  if (!sent.length) throw new Error("No credit to a TEAM_ACCOUNTS wallet in this transaction.");
+  await recordLedger(
+    sent.map((x) => ({ kind: "overhead" as const, category: "internal_testing", amount: x.amount, txId, counterparty: x.account, note: input.note ?? "Funding a team test account" })),
+  );
 }
 
 async function refundEscrow(runId: string, to: string, amount: Tinybar, reason: string) {
@@ -587,10 +624,10 @@ export interface Runway {
 
 export async function computeRunway(db: DbShape): Promise<Runway | null> {
   if (!agentConfigured()) return null;
-  const { AccountBalanceQuery } = await import("@hiero-ledger/sdk");
-  const { client, accountId } = agent();
-  const bal = await new AccountBalanceQuery().setAccountId(accountId).execute(client);
-  const balance = Number(bal.hbars.toTinybars().toString());
+  // The SDK's AccountBalanceQuery is retired; the Mirror Node balance lags consensus by a few seconds.
+  const acct = await getAccount(agent().accountId.toString());
+  if (!acct?.balance) return null;
+  const balance = acct.balance.balance;
   let liabilities = 0;
   for (const run of db.runs) if (run.status === "open" || run.status === "closing") liabilities += Math.max(0, escrowRemaining(db, run.id));
   const free = balance - liabilities;
