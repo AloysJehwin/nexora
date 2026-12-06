@@ -16,7 +16,7 @@ ETHGlobal allows AI tools if their use is attributed. This file records what was
 | Design decisions | Reviewed and approved the spec | Proposed the architecture ("LLM proposes, policy decides, Hedera records"), accounting rules, screening checks and adaptive rules |
 | Code | Directed the work and reviewed the output | Wrote the code listed below |
 | Keys, accounts, funding, outside testers | All of it: AI never handles private keys or funds wallets | None |
-| Demo video | Recorded and narrated by the team (real voice) | None |
+| Demo video | Narrated by the team in their own voice; chose the scenes | Wrote the slides and the script that drives Chrome to capture the screen footage, and drafted the narration script |
 
 ## Files written with AI assistance
 

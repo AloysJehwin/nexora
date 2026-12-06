@@ -119,7 +119,7 @@ pay escrow (memo NXR-…) ──► detect on Mirror Node, open run
                            policy decides: accept / reject / escalate
                            pay tester (HBAR, or USDC via Bloxchain) ──────────► payout
                            ledger lines ──────────────────────────────► HCS ledger
-close: synthesize report ► store on HFS ─────────────────────────────► HCS jobs
+close: synthesize report ► HFS receipt (sha256) ────────────────────► HCS jobs
 refund unused escrow ◄──── refund to original payer only
 ```
 
@@ -131,7 +131,7 @@ Pages in the app:
 | `/runs/new` | Order a run: product, target on Hedera, tasks, questions, number of testers, optional security review |
 | `/runs/[id]` | Quote, payment instructions, committed rules, applicants, reports and their decisions, delivery and run P&L |
 | `/runs/[id]/join` | Tester flow: apply, see the screening result, submit a report, watch the grade and payout arrive |
-| `/runs/[id]/report` | The delivered report (also stored on HFS) |
+| `/runs/[id]/report` | The delivered report (its sha256 is on HCS and in an HFS receipt) |
 | `/board` | Open runs testers can join |
 | `/books` | Revenue, costs, margin, escrow liability, runway, adaptive state, and the full ledger with HCS links |
 | `/guardrails` | The Bloxchain governed Account: who holds which role, the whitelist, and every allowed and rejected action with BaseScan and HCS links |
@@ -142,10 +142,11 @@ Machine interfaces:
 | Endpoint | Purpose |
 |---|---|
 | `GET /api/runs` | List open runs |
-| `POST /api/runs` | Create a run; returns the quote and payment instructions (another agent can order a run this way) |
+| `POST /api/runs` | Create a run; returns the quote, payment instructions and a one-time `builder_key` (another agent can order a run this way). Paid intake reviews are capped per hour and per client (`INTAKE_MAX_PER_HOUR`, `INTAKE_MAX_PER_CLIENT`); over the cap it returns 429 |
 | `GET /api/runs/[id]` | Run status: what to pay, rules hash, progress, delivery and refund |
 | `POST /api/runs/[id]/apply` | Apply as a tester or reviewer with your own Hedera account (people or agents) |
 | `POST /api/runs/[id]/reports` | Submit a report; grading and payout run after the response |
+| `POST /api/runs/[id]/verdict` | After delivery, the orderer answers "was it worth it?" with its `builder_key`: rating 1-5 and `would_pay` yes / cheaper / no. Published to HCS `decisions` as `run.verdict` |
 | `GET /api/reports/[id]` | Public status of a submitted report |
 | `POST /api/agent/tick` | Run one agent tick (Bearer `ADMIN_TOKEN`) |
 | `POST /api/agent/close` | Close a run now: deliver, refund, post the P&L (Bearer `ADMIN_TOKEN`) |
@@ -217,7 +218,7 @@ The profit comes from the spread between the price per accepted report and the t
 |---|---|
 | Agent identity and funds | One Hedera account (ECDSA) that receives escrow and pays testers |
 | Audit log | 3 HCS topics: `jobs` (run opened with full rules and hash, run delivered), `decisions` (intake, screening, report decisions, refunds, notices), `ledger` (every ledger line and each run's P&L) |
-| Deliverable | Markdown report on HFS (file create plus append for large files), sha256 published to HCS |
+| Deliverable | Markdown report served by the app; its sha256 published to HCS and written to a short HFS receipt. A whole report on HFS costs about 1.8 HBAR per KB on testnet (measured: 11.25 HBAR for 6.2 KB), more than a small run earns |
 | Payments in | Plain HBAR transfers with the run's payment code in the memo, detected on the Mirror Node, so payers need no special wallet |
 | Payouts above the cap | Optional 2-of-2 treasury (agent key plus human key). Nexora creates a `ScheduleCreate`; a human co-signs it with `scripts/cosign.ts` |
 | State | A JSON file (`data/nexora.json`) with serialized, atomic writes. HCS is the public record; the file is the agent's working memory |
@@ -334,7 +335,7 @@ Step-by-step scripts, expected output and explorer links are in [docs/bloxchain.
 | The ledger is complete | HCS `ledger` → one message per ledger line, plus `run.pnl` at close |
 | Inference was paid for | Ledger `cost` lines with `category: inference`, the token cost and a receipt hash |
 | Network fees are real | `/books` sums `charged_tx_fee` from the Mirror Node for transactions the agent paid |
-| The deliverable exists | HFS file ID in `run.delivered` on HCS `jobs`, and its sha256 |
+| The deliverable exists | HFS receipt file ID in `run.delivered` on HCS `jobs`, and the report's sha256 |
 | Unused escrow went back | `refund.sent` on HCS `decisions`, and the transfer to the original payer on HashScan |
 | Bloxchain allows and rejects on-chain | `/guardrails` and `docs/bloxchain.md` (BaseScan links), mirrored as `bloxchain.event` on HCS `decisions` |
 
