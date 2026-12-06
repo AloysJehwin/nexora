@@ -16,7 +16,7 @@ const KIND_LABEL: Record<string, string> = {
   "rejected-selector": "Agent tried approve() on USDC",
   "refund-requested": "Refund requested (time-locked)",
   "refund-cancelled": "Refund cancelled before settlement",
-  "refund-approved": "Refund settled after the time lock",
+  "refund-approved": "Refund approved by the owner, USDC sent",
   "refund-approve-early-rejected": "Early settlement attempt refused",
 };
 
@@ -53,7 +53,7 @@ async function GuardrailsView() {
         <p className="mt-2 max-w-2xl text-muted">
           USDC payouts on Base Sepolia come from a Bloxchain governed Account, not from a bare agent key. The agent may only call{" "}
           <code className="num text-[13px]">transfer</code> on USDC. Any other token or action is refused by the account on-chain, and
-          larger refunds wait behind a time lock where a human can cancel them. Every event below is also posted to Nexora&apos;s HCS
+          refunds wait behind a time lock where a human can cancel them. Every event below is also posted to Nexora&apos;s HCS
           decisions topic.
         </p>
       </div>
