@@ -82,10 +82,13 @@ export async function startAiTests(): Promise<number> {
     }
     return out;
   });
+  const started: Promise<void>[] = [];
   for (const t of picked) {
     running.add(t.id);
-    void runAiTest(t).finally(() => running.delete(t.id));
+    started.push(runAiTest(t).finally(() => running.delete(t.id)));
   }
+  // On serverless, detached work is frozen once the request ends: finish the passes inside this tick.
+  if (process.env.VERCEL) await Promise.allSettled(started);
   return picked.length;
 }
 

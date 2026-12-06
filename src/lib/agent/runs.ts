@@ -7,7 +7,7 @@ import { storeFile } from "../hedera/hfs";
 import { getAccount, getTransaction, incomingTransfers, isoToTs, payerOf, tsToIso } from "../hedera/mirror";
 import { scheduleTreasuryPayout, sendHbar } from "../hedera/transfer";
 import { hbar, toHbar } from "../money";
-import { mutate, newId, newPaymentCode, readDb } from "../store";
+import { mutate, newId, newPaymentCode, readDb, remoteStore, storeReady } from "../store";
 import type { Application, DbShape, Report, Role, Run, Tinybar } from "../types";
 import { gradeReport, intakeReview, intakeRules, REVIEWER_RUBRIC, synthesizeReport, TESTER_RUBRIC } from "./grader";
 import { recordLedger } from "./ledger";
@@ -407,7 +407,8 @@ export async function scanPayments(): Promise<number> {
         detail: `${AI_PERSONA_ORDER.slice(0, pay.ai).map((p) => AI_PERSONAS[p].label).join(", ")}. They start right away and read only ${new URL(run.product.url).hostname}.`,
         via: ["agent"],
       });
-      void startAiTests();
+      // On serverless the tick itself starts and awaits them (a detached promise would be frozen).
+      if (!process.env.VERCEL) void startAiTests();
     }
   }
   await mutate((d) => {
@@ -1111,10 +1112,37 @@ export async function syncBloxchainToHcs(): Promise<number> {
   return sent;
 }
 
-export async function tick(): Promise<void> {
-  if (ticking) return;
+/** A tick may hold the cross-instance lease this long; matches the function's max duration. */
+export const TICK_LEASE_MS = 300_000;
+
+export type TickResult = "ran" | "busy" | "throttled" | "not_ready";
+
+/**
+ * One pass of the agent loop. Never runs twice at once: in-process via `ticking`, and on the
+ * remote store (several serverless instances) via a lease in the db taken by compare-and-swap.
+ * `minIntervalMs` skips the pass if another one started that recently (used by the lazy tick).
+ */
+export async function tick(opts: { minIntervalMs?: number } = {}): Promise<TickResult> {
+  if (ticking) return "busy";
   ticking = true;
+  let owner: string | null = null;
+  let released = false;
   try {
+    if (remoteStore()) {
+      // Never act on an empty remote store: it would re-scan old payments as new.
+      if (!(await storeReady())) return "not_ready";
+      const me = newId("tick");
+      const got = await mutate((d): TickResult | "ok" => {
+        const now = Date.now();
+        const lease = d.agent.tickLease;
+        if (lease && new Date(lease.until).getTime() > now) return "busy";
+        if (opts.minIntervalMs && lease && now - new Date(lease.startedAt).getTime() < opts.minIntervalMs) return "throttled";
+        d.agent.tickLease = { owner: me, startedAt: new Date(now).toISOString(), until: new Date(now + TICK_LEASE_MS).toISOString() };
+        return "ok";
+      });
+      if (got !== "ok") return got;
+      owner = me;
+    }
     await scanPayments().catch((e) => console.error("[tick] payments:", (e as Error).message));
     await startAiTests().catch((e) => console.error("[tick] ai testers:", (e as Error).message));
     const db = await readDb();
@@ -1134,10 +1162,19 @@ export async function tick(): Promise<void> {
     await adaptAgent().catch((e) => console.error("[tick] adapt:", (e as Error).message));
     await syncBloxchainToHcs().catch((e) => console.error("[tick] bloxchain sync:", (e as Error).message));
     await mutate((d) => {
-      d.agent.lastTickAt = new Date().toISOString();
+      const now = new Date().toISOString();
+      d.agent.lastTickAt = now;
+      if (owner && d.agent.tickLease?.owner === owner) d.agent.tickLease.until = now;
     });
+    released = true;
+    return "ran";
   } finally {
     ticking = false;
+    if (owner && !released) {
+      await mutate((d) => {
+        if (d.agent.tickLease?.owner === owner) d.agent.tickLease.until = new Date().toISOString();
+      }).catch((e) => console.error("[tick] lease release:", (e as Error).message));
+    }
   }
 }
 

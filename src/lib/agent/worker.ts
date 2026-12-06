@@ -7,6 +7,12 @@ const g = globalThis as unknown as { __nexoraWorker?: NodeJS.Timeout };
 export function startWorker(): void {
   const e = env();
   if (!e.WORKER_ENABLED || g.__nexoraWorker) return;
+  // Serverless instances freeze between requests: on Vercel the loop runs from the cron
+  // route and a throttled tick after page loads (see ./kick.ts), not from a timer.
+  if (process.env.VERCEL) {
+    console.log("[nexora] on Vercel: interval worker off; ticks come from cron and page loads");
+    return;
+  }
   if (!agentConfigured()) {
     console.warn("[nexora] agent account not configured; worker not started");
     return;

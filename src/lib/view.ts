@@ -3,6 +3,7 @@ import { computeBooks } from "./agent/ledger";
 import { computeRunway, type Runway } from "./agent/runs";
 import { agent } from "./hedera/client";
 import { feesPaidBy } from "./hedera/mirror";
+import { kickAgent } from "./agent/kick";
 import { readDb } from "./store";
 import { HEDERA_LIST_USD, type Prices, type UnitCosts } from "./economics";
 import type { DbShape } from "./types";
@@ -49,8 +50,11 @@ export async function booksSnapshot(db: DbShape) {
   return { books, networkFees, feeTxCount: fees?.count ?? 0, netMargin: books.margin - networkFees };
 }
 
+/** The db snapshot for a page. On Vercel this also schedules a throttled agent tick after the response. */
 export async function loadDb() {
-  return readDb();
+  const db = await readDb();
+  kickAgent(db);
+  return db;
 }
 
 /**
