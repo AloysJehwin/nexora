@@ -1,0 +1,8 @@
+# Never upload local secrets or the local agent db (the hosted app uses Vercel Blob).
+.env*
+!.env.example
+data/nexora.json
+data/*.tmp
+node_modules
+.next
+*.tsbuildinfo

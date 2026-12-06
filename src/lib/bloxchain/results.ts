@@ -7,6 +7,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import sdkPkg from "@bloxchain/sdk/package.json" with { type: "json" };
 import contractsPkg from "@bloxchain/contracts/package.json" with { type: "json" };
+import { mutateJsonDoc, readJsonDoc, remoteStore } from "../store";
 import { CHAIN_ID, EXPLORER, NETWORK_NAME, explorerTx, type OfficialAddressBook } from "./core";
 
 export type BloxEventKind =
@@ -92,7 +93,18 @@ function emptyResults(): BloxchainResults {
   };
 }
 
+/** On the remote store (Vercel) the results live next to the db; the bundled file is the starting point. */
+const REMOTE_DOC = "bloxchain.json";
+
 export async function readResultsFile(): Promise<BloxchainResults | null> {
+  if (remoteStore()) {
+    const doc = await readJsonDoc<BloxchainResults>(REMOTE_DOC);
+    if (doc) return doc;
+  }
+  return readLocalResults();
+}
+
+async function readLocalResults(): Promise<BloxchainResults | null> {
   try {
     const raw = await fs.readFile(resultsPath(), "utf8");
     return JSON.parse(raw) as BloxchainResults;
@@ -108,8 +120,24 @@ let writeChain: Promise<unknown> = Promise.resolve();
 
 /** Read, mutate and atomically rewrite data/bloxchain.json (creates data/ if missing). */
 export function updateResults(mutate: (r: BloxchainResults) => void): Promise<BloxchainResults> {
+  if (remoteStore()) {
+    return mutateJsonDoc(
+      REMOTE_DOC,
+      async () => (await readLocalResults()) ?? emptyResults(),
+      (current: BloxchainResults) => {
+        current.events ??= [];
+        current.latest ??= {};
+        current.network = { name: NETWORK_NAME, chainId: CHAIN_ID, explorer: EXPLORER };
+        current.packages = { sdk: sdkPkg.version, contracts: contractsPkg.version };
+        mutate(current);
+        current.updatedAt = new Date().toISOString();
+        return current;
+      },
+      jsonReplacer,
+    );
+  }
   const run = writeChain.then(async () => {
-    const current = (await readResultsFile()) ?? emptyResults();
+    const current = (await readLocalResults()) ?? emptyResults();
     current.events ??= [];
     current.latest ??= {};
     current.network = { name: NETWORK_NAME, chainId: CHAIN_ID, explorer: EXPLORER };
