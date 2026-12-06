@@ -1,7 +1,8 @@
 import Link from "next/link";
 import { connection } from "next/server";
 import { Suspense } from "react";
-import { Badge, Card, Hbar, HcsLink, Label, Stat, StatusBadge, TxLink } from "@/components/ui";
+import { Card, Hbar, HcsLink, Label, Stat, StatusBadge, TxLink } from "@/components/ui";
+import { RunFlow } from "@/components/run-flow";
 import { booksSnapshot, loadDb } from "@/lib/view";
 import { fmtHbar } from "@/lib/money";
 import { env } from "@/lib/config";
@@ -13,16 +14,13 @@ export default function Home() {
     <div className="space-y-14">
       <section className="grid gap-10 md:grid-cols-[1.25fr_1fr] md:items-end">
         <div>
-          <Badge tone="good">Autonomous agent on Hedera</Badge>
-          <h1 className="mt-4 text-[42px] font-semibold leading-[1.05] tracking-tight md:text-[54px]">
+          <h1 className="text-[42px] font-semibold leading-[1.05] tracking-tight md:text-[54px]">
             Real people test your app.
             <br />
             You pay only for reports that hold up.
           </h1>
           <p className="mt-5 max-w-xl text-[17px] leading-relaxed text-muted">
-            Nexora recruits testers, checks on Hedera that they really used your product, grades every report against rules it
-            commits to HCS before anyone starts, and pays accepted testers from its own account. Unused escrow comes back to you
-            automatically.
+            An agent with its own Hedera account hires AI and human testers, grades their reports and pays them.
           </p>
           <div className="mt-7 flex gap-3">
             <Link href="/runs/new" className="rounded-md bg-ink px-4 py-2.5 text-sm font-medium text-paper hover:bg-ink/85">
@@ -38,34 +36,16 @@ export default function Home() {
           <dl className="mt-3 space-y-2 text-sm">
             <Row k="Accepted tester report" v={fmtHbar(hbar(e.PRICE_PER_REPORT_HBAR))} />
             <Row k="…of which the tester receives" v={fmtHbar(hbar(e.TESTER_PAYOUT_HBAR))} />
+            <Row k="AI tester pass" v={fmtHbar(hbar(e.AI_TESTER_PRICE_HBAR))} />
             <Row k="Security review (optional)" v={fmtHbar(hbar(e.REVIEW_PRICE_HBAR))} />
             <Row k="Rejected reports" v="free to you" />
             <Row k="Unused escrow" v="refunded" />
           </dl>
-          <div className="rule-dashed my-4" />
-          <p className="text-xs leading-relaxed text-muted">
-            Prices rise automatically when the agent&apos;s runway is short or a run attracts too many bad reports. Every change is
-            announced on HCS.
-          </p>
         </Card>
       </section>
 
-      <section>
-        <ol className="grid gap-px overflow-hidden rounded-lg border border-line bg-line md:grid-cols-5">
-          {[
-            ["Escrow", "Pay the quote with a memo-tagged HBAR transfer. No wallet connect needed."],
-            ["Commit", "Tasks, rubric and acceptance rules are hashed to HCS before recruiting."],
-            ["Screen", "Applicants are checked on the Mirror Node: age, funding source, clustering."],
-            ["Verify + grade", "On-chain usage is confirmed, then an LLM grades the report. Code decides payment."],
-            ["Deliver", "Ranked report on Hedera File Service, testers paid, unused escrow refunded."],
-          ].map(([t, d], i) => (
-            <li key={t} className="bg-card p-4">
-              <div className="num text-xs text-faint">0{i + 1}</div>
-              <div className="mt-1 font-medium">{t}</div>
-              <p className="mt-1 text-[13px] leading-snug text-muted">{d}</p>
-            </li>
-          ))}
-        </ol>
+      <section aria-label="How a run works">
+        <RunFlow price={e.PRICE_PER_REPORT_HBAR} payout={e.TESTER_PAYOUT_HBAR} agentId={e.NEXORA_ACCOUNT_ID ?? "0.0.agent"} />
       </section>
 
       <Suspense fallback={<div className="h-40 animate-pulse rounded-lg bg-line/40" />}>
