@@ -1115,14 +1115,30 @@ export async function syncBloxchainToHcs(): Promise<number> {
 /** A tick may hold the cross-instance lease this long; matches the function's max duration. */
 export const TICK_LEASE_MS = 300_000;
 
-export type TickResult = "ran" | "busy" | "throttled" | "not_ready";
+export type TickResult = "ran" | "busy" | "throttled" | "not_ready" | "idle";
+
+/**
+ * Whether a tick has anything to do right now: runs awaiting payment or open, reports or AI
+ * passes in flight, or an incoming transfer in the scan window that has not been handled.
+ * Read-only (db + Mirror Node), so the lazy tick can skip idle passes without writing.
+ */
+export async function agentHasWork(db: DbShape): Promise<boolean> {
+  if (db.runs.some((r) => r.status === "awaiting_payment" || r.status === "open")) return true;
+  if (db.reports.some((r) => r.status === "pending" || r.status === "processing")) return true;
+  if ((db.aiTests ?? []).some((t) => t.status === "queued" || t.status === "running")) return true;
+  if (!agentConfigured()) return false;
+  const me = agent().accountId.toString();
+  const transfers = await incomingTransfers(me, isoToTs(new Date(Date.now() - 3600_000 - 60_000).toISOString()));
+  const seen = new Set(db.agent.seenPaymentTxIds);
+  return transfers.some((t) => !seen.has(t.tx.transaction_id));
+}
 
 /**
  * One pass of the agent loop. Never runs twice at once: in-process via `ticking`, and on the
  * remote store (several serverless instances) via a lease in the db taken by compare-and-swap.
  * `minIntervalMs` skips the pass if another one started that recently (used by the lazy tick).
  */
-export async function tick(opts: { minIntervalMs?: number } = {}): Promise<TickResult> {
+export async function tick(opts: { minIntervalMs?: number; idleFullTickMs?: number } = {}): Promise<TickResult> {
   if (ticking) return "busy";
   ticking = true;
   let owner: string | null = null;
@@ -1131,6 +1147,13 @@ export async function tick(opts: { minIntervalMs?: number } = {}): Promise<TickR
     if (remoteStore()) {
       // Never act on an empty remote store: it would re-scan old payments as new.
       if (!(await storeReady())) return "not_ready";
+      // Each write is a billed Blob operation: when nothing needs doing, only run a full
+      // pass (pricing, notices, Bloxchain sync) every `idleFullTickMs`.
+      if (opts.idleFullTickMs) {
+        const db = await readDb();
+        const last = db.agent.lastTickAt ? new Date(db.agent.lastTickAt).getTime() : 0;
+        if (Date.now() - last < opts.idleFullTickMs && !(await agentHasWork(db))) return "idle";
+      }
       const me = newId("tick");
       const got = await mutate((d): TickResult | "ok" => {
         const now = Date.now();
