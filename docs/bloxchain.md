@@ -132,7 +132,7 @@ Gas: the mint is sent from the owner with the catalog gas limit (16,777,216; abo
 
 ## Faucets
 
-- Base Sepolia ETH: Coinbase Developer Platform faucet (https://portal.cdp.coinbase.com/products/faucet) or Alchemy (https://www.alchemy.com/faucets/base-sepolia).
+- Base Sepolia ETH: Coinbase Developer Platform faucet (sign in, then Onchain Tools > Faucet; 0.0001 ETH per claim, up to 0.1 ETH a day) or Alchemy (https://www.alchemy.com/faucets/base-sepolia). The whole live demo used about 0.00014 ETH of gas.
 - Base Sepolia USDC: Circle faucet, https://faucet.circle.com (choose Base Sepolia), then transfer to the Account address.
 
 ## Evidence file and server API
@@ -150,10 +150,11 @@ block, gas, decoded revert). `latest` keeps the newest event of each kind for th
 
 ## Honest notes and open points
 
-- **Not yet run end to end on chain.** No keys existed while this was written. Verified: TypeScript
-  typecheck, the read-only `01-mint.ts --dry-run` against Base Sepolia, and offline checks of
-  policy planning, batch encoding and error decoding. Mint, batches, payout, rejections and refunds
-  follow the SDK docs and the contract source, but their first real run is still pending.
+- **Run end to end on Base Sepolia on 2026-12-06.** Account
+  `0x24677144ADbA1C27B6D2753ddD3FBa4e56545470`. Every step in the run order above passed on its first
+  live attempt, with the inner record checked each time. The 11 events (mint to signed refund
+  approval) are on the HCS decisions topic `0.0.11758484`, sequences 5 to 15. The README's
+  "Bloxchain on Base Sepolia" table has every BaseScan link.
 - **No on-chain amount or recipient limit.** The guard checks the target contract, the function
   selector and the roles. It does not decode calldata, so PAYOUT_AGENT can send any amount of the
   escrow's USDC to any address. Real bounds: the escrow balance per run (fund only what the run
@@ -166,6 +167,7 @@ block, gas, decoded revert). `latest` keeps the newest event of each kind for th
   role batch. The PAYOUT_AGENT handler grants are permanent while the role exists (handler schemas are
   non-revocable); removing the whole role clears them.
 - Gas constants (`GOVERNED_TX_GAS` 1M, guard batch 2.2M, role batch 3.8M, inner call 300k) are
-  generous estimates, not measured yet.
+  generous limits. Measured: payout 506k, refund request 426k, signed approval 244k, cancel 122k,
+  guard batch 1.45M, role batch 3.05M, mint 16.15M (of the 16.78M catalog limit).
 - The Bloxchain Platform link printed by `01-mint.ts` (`https://bloxchain.app/workspace/84532/<account>`)
   is a guess at the URL pattern; Base Sepolia support in the Platform UI is unverified.
